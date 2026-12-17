@@ -175,18 +175,33 @@ def player_from_log(db,gid,message,command):
     reply=message.get('reply_message') or {}
     if int(reply.get('from_id') or 0)>0:
         return int(reply['from_id'])
-    for body,_,_ in originals(message):
-        match=re.search(r'^\s*([^\n,]{2,75}),\s*Вы\b',body)
+    for body,stamp,mid in originals(message):
+        for node in list(message.get('fwd_messages') or []) + [reply]:
+            if not isinstance(node,dict) or node.get('text') != body:
+                continue
+            peer=int(node.get('peer_id') or message.get('peer_id') or 0)
+            cmid=int(node.get('conversation_message_id') or node.get('id') or 0)
+            if peer>=2000000000 and cmid:
+                try:
+                    row=db.execute("SELECT actor_vk_id FROM guild_currency_ops WHERE guild_id=? AND source_key=? AND kind='treasury' AND status='completed'",(gid,f'vk:{peer}:{cmid}')).fetchone()
+                    if row and row[0]: return int(row[0])
+                except Exception:
+                    pass
+        match=re.search(r'^\s*([^\n,]{2,100}),\s*Вы\b',body,re.I)
         if match:
-            nick=match[1].strip()
-            try:
-                rows=db.execute("""SELECT DISTINCT vk_id FROM observed_guild_players
-                  WHERE chat_guild_id=? AND nickname=? COLLATE NOCASE AND vk_id>0""",
-                  (gid,nick)).fetchall()
-                if len(rows)==1:
-                    return int(rows[0][0])
-            except Exception:
-                pass
+            head=match[1]
+            mention=re.search(r'\[id(\d+)\|[^]]+\]',head,re.I)
+            if mention: return int(mention[1])
+            def norm(value):
+                return re.sub(r'[^\w\s-]','',str(value)).strip().casefold().replace('ё','е')
+            nick=norm(head)
+            candidates=set()
+            for sql in ("SELECT vk_id,nickname FROM observed_guild_players WHERE chat_guild_id=? AND vk_id>0", "SELECT vk_id,game_nickname FROM guild_player_profiles WHERE guild_id=? AND vk_id>0"):
+                try:
+                    candidates.update(int(row[0]) for row in db.execute(sql,(gid,)) if nick and norm(row[1])==nick)
+                except Exception:
+                    pass
+            if len(candidates)==1: return candidates.pop()
     return None
 
 
