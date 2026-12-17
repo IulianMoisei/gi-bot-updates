@@ -79,10 +79,13 @@ def _parse_race_names(value):
    queue.extend(item)
   elif isinstance(item,str):
    norm=item.casefold().replace('ё','е')
+   matches=[]
    for race,aliases in RACE_NAMES.items():
-    if race not in seen and any(re.search(r'(?<![а-яa-z])'+re.escape(alias)+r'(?![а-яa-z])',norm)
-                                for alias in aliases):
-     seen.append(race)
+    for alias in aliases:
+     match=re.search(r'(?<![а-яa-z])'+re.escape(alias)+r'(?![а-яa-z])',norm)
+     if match:matches.append((match.start(),race))
+   for _,race in sorted(matches):
+    if race not in seen:seen.append(race)
  return tuple(seen)
 
 
@@ -243,6 +246,8 @@ def observe_verified_profile(db, lock, gid, uid, message):
    except (ValueError,TypeError):previous=()
    if not races:
     races=previous
+   if len(previous)==2 and len(races)==1 and not re.search(r'\bкласс\s*[:：—-]',str(message),re.I):
+    races=previous
    # A fully identified and authenticated class line is authoritative even
    # when the character has since changed the number of permanent races.
    if voices is None:voices=existing[1]
@@ -391,6 +396,7 @@ def _effective_races(api_races, stored_races, stored_at, now=None):
  """
  saved=tuple(dict.fromkeys(r for r in (stored_races or ()) if r in RACE_NAMES))
  api=tuple(dict.fromkeys(r for r in (api_races or ()) if r in RACE_NAMES))
+ if len(saved)==2:return saved
  if len(api)==2:return api
  if saved:return saved
  return api
@@ -1224,9 +1230,9 @@ def _refresh_my_races(db,lock,gid,uid,send):
  saved,_,stamp=_profile_snapshot(db,gid,uid)
  current=_effective_races(_parse_race_names(race),saved,stamp)
  if not current:send('❌ API не вернул расы. Вызови игровой профиль и повтори команду.'+(f' Уровень: {level}💀.' if level else ''));return True
- if len(_parse_race_names(race))==2:
+ if len(_parse_race_names(race))==2 and len(saved)!=2:
   observe_verified_profile(db,lock,gid,uid,'Расы: '+' / '.join(current))
- send(('✅ Расы обновлены: ' if len(_parse_race_names(race))==2 else 'ℹ️ Сохранённые расы: ')+' / '.join(current))
+ send(('✅ Расы обновлены: ' if len(current)==2 else '⚠️ Определена только одна раса. Вызови «Мой профиль» в ГИ-чате. Текущие данные: ')+' / '.join(current))
  return True
 
 
