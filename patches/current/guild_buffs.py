@@ -399,6 +399,8 @@ def _effective_races(api_races, stored_races, stored_at, now=None):
  api=tuple(dict.fromkeys(r for r in (api_races or ()) if r in RACE_NAMES))
  # GetCharacterInfo may expose an active racial blessing as a race.
  # Only an authenticated game profile establishes permanent races.
+ if len(saved)==2:return saved
+ if len(api)==2:return api
  return saved
 
 
@@ -415,7 +417,8 @@ def _race_workers_available(workers,code,verified_races=None,temporary_races=Non
  matched=set();unknown=0
  for row in workers:
   stored=tuple(verified_races.get(int(row['uid']),()))
-  actual=_effective_races((),stored,verified_times.get(int(row['uid']),0))
+  api_races=() if len(stored)==2 else _token_race(str(row['token']))
+  actual=_effective_races(api_races,stored,verified_times.get(int(row['uid']),0))
   if expected in actual or expected==temporary_races.get(int(row['uid'])):matched.add(int(row['uid']))
   elif not actual:unknown+=1
  return matched,unknown
@@ -1253,7 +1256,8 @@ def _token_check(token,uid):
 
 
 def parse_orders(text):
- s=text.lower().strip().lstrip('/')
+ raw=text.lower().strip()
+ s=raw.lstrip('/')
  m=re.fullmatch(r'баф\s+([^\s]+).*',s)
  if m:
   codes=[]
@@ -1265,8 +1269,8 @@ def parse_orders(text):
   return sorted(codes,key=lambda c:0 if c in RACE_CODES else 1)
  m=re.fullmatch(r'дбаф\s+([нбд]).*',s)
  if m:return ['д'+m.group(1)]
- if s in ('/свет','/чистка','/огонь','свет','чистка','огонь'):
-  return [s.lstrip('/')]
+ if raw in ('/свет','/чистка','/огонь'):
+  return [s]
  m=re.fullmatch(r'респ\s+(\d{1,5})',s)
  if m:return ['респ:'+m.group(1)]
  return []
