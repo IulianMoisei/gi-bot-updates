@@ -1108,6 +1108,7 @@ def dm(vk,m,edit_cmid=None):
   if not tax_g:return send(vk,peer,'❌ Выбери гильдию для налогового счёта.')
   tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,m,has(int(tax_g['id']),uid,'ГМ'))
   if tax_result:return send(vk,peer,tax_result)
+  if t in ('налог','/налог'):return
  if coder_market_command(vk,peer,uid,txt):return
  if re.match(r'^/?цена(?:\s|$)',txt,re.I):
   item=re.sub(r'^/?цена\s*','',txt,count=1,flags=re.I).strip()
@@ -1908,6 +1909,7 @@ def chat(vk,m):
       or lower.startswith('/налог ') or lower.startswith('налог ')) and not lower.startswith('/налог личные множители'):
    answer=guild_taxes.handle(DB,LOCK,int(g['id']),uid,m,has(g['id'],uid,'ГМ'))
    if answer:return send(vk,peer,answer)
+   if lower in ('налог','/налог'):return
   if guild_buffs.chat(vk,m,g,DB,LOCK,lambda message:send(vk,peer,message),has,member,WD_TOKEN,coder_ids=CODER):return
  # No account balance can be credited from ordinary player messages, forwarded
  # logs, direct messages or unregistered chats. Only ORIGINAL game messages
