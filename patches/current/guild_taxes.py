@@ -1,0 +1,298 @@
+"""Guild tax ledger: separate from bank currency and warehouse inventory."""
+import datetime as dt
+import hashlib
+import json
+import re
+from zoneinfo import ZoneInfo
+
+DEFAULT_BANDS = [[30, 5], [100, 10], [200, 15], [250, 20], [300, 25]]
+GAME_VK_ID = -183040898
+_READY = set()
+
+
+def ensure_schema(db, lock):
+    with lock:
+        if id(db) in _READY:
+            return
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS guild_tax_rules (
+          guild_id INTEGER PRIMARY KEY,
+          bands TEXT NOT NULL, interpolate INTEGER NOT NULL DEFAULT 1,
+          gold_rate INTEGER NOT NULL DEFAULT 100,
+          gold_cap INTEGER NOT NULL DEFAULT 50000,
+          bag_rep INTEGER NOT NULL DEFAULT 10);
+        CREATE TABLE IF NOT EXISTS guild_tax_receipts (
+          guild_id INTEGER NOT NULL, source_key TEXT NOT NULL,
+          player_id INTEGER NOT NULL, week TEXT NOT NULL,
+          kind TEXT NOT NULL, amount INTEGER NOT NULL,
+          operator_id INTEGER NOT NULL, created_at TEXT NOT NULL,
+          PRIMARY KEY(guild_id,source_key));
+        CREATE TABLE IF NOT EXISTS guild_tax_rep_snapshots (
+          guild_id INTEGER NOT NULL, player_id INTEGER NOT NULL,
+          last_total INTEGER NOT NULL, PRIMARY KEY(guild_id,player_id));
+        """)
+        db.commit()
+        _READY.add(id(db))
+
+
+def rules(db, gid):
+    row = db.execute("SELECT bands,interpolate,gold_rate,gold_cap,bag_rep FROM guild_tax_rules WHERE guild_id=?", (gid,)).fetchone()
+    if not row:
+        return dict(bands=DEFAULT_BANDS, interpolate=True, gold_rate=100, gold_cap=50000, bag_rep=10)
+    return dict(bands=json.loads(row[0]), interpolate=bool(row[1]),
+                gold_rate=int(row[2]), gold_cap=int(row[3]), bag_rep=int(row[4]))
+
+
+def save_rules(db, lock, gid, **updates):
+    with lock:
+        cfg = rules(db, gid)
+        cfg.update(updates)
+        db.execute("""INSERT INTO guild_tax_rules VALUES(?,?,?,?,?,?)
+          ON CONFLICT(guild_id) DO UPDATE SET bands=excluded.bands,
+            interpolate=excluded.interpolate,gold_rate=excluded.gold_rate,
+            gold_cap=excluded.gold_cap,bag_rep=excluded.bag_rep""",
+            (gid, json.dumps(cfg['bands']), int(cfg['interpolate']),
+             cfg['gold_rate'], cfg['gold_cap'], cfg['bag_rep']))
+        db.commit()
+
+
+def elite_due(level, cfg):
+    if not level:
+        return 0
+    points = sorted((int(level),int(rep)) for level,rep in cfg['bands'])
+    if level < points[0][0]:
+        return 0
+    prior_level, prior_rep = points[0]
+    for next_level, next_rep in points[1:]:
+        if level < next_level:
+            if not cfg['interpolate']:
+                return prior_rep
+            return prior_rep + (next_rep-prior_rep)*(level-prior_level)//(next_level-prior_level)
+        prior_level, prior_rep = next_level, next_rep
+    return prior_rep
+
+
+def current_week():
+    try:
+        now = dt.datetime.now(ZoneInfo('Europe/Warsaw')).date()
+    except Exception:
+        now = dt.datetime.now(dt.timezone.utc).date()
+    return (now - dt.timedelta(days=now.weekday())).isoformat()
+
+
+def player_level(db, gid, uid):
+    try:
+        row=db.execute("""SELECT game_level FROM observed_guild_players
+          WHERE chat_guild_id=? AND vk_id=? AND game_level IS NOT NULL
+          ORDER BY updated_at DESC LIMIT 1""",(gid,uid)).fetchone()
+        return int(row[0]) if row else None
+    except Exception:
+        return None
+
+
+def account_text(db, lock, gid, uid):
+    ensure_schema(db,lock)
+    with lock:
+        cfg=rules(db,gid)
+        level=player_level(db,gid,uid)
+        totals=dict(db.execute("""SELECT kind,SUM(amount) FROM guild_tax_receipts
+          WHERE guild_id=? AND player_id=? AND week=? GROUP BY kind""",
+          (gid,uid,current_week())).fetchall())
+    gold=int(totals.get('gold',0))
+    elite=int(totals.get('rep',0))
+    goal_gold=min(level*cfg['gold_rate'],cfg['gold_cap']) if level else None
+    goal_elite=elite_due(level,cfg) if level else None
+    return (f'💰 Налоговый счёт за неделю с {current_week()}\n'
+        f'💀 Уровень: {level or "неизвестен"}\n'
+        f'🏅 Элитки: {elite}/{goal_elite if goal_elite is not None else "?"}\n'
+        f'🪙 Золото: {gold}/{goal_gold if goal_gold is not None else "?"}\n'
+        f'📦 Один мешок элитных трофеев = {cfg["bag_rep"]} репутации.\n'
+        'Это учёт налогов, а не перевод валюты из банка ГИ.')
+
+
+def settings_text(db,lock,gid):
+    ensure_schema(db,lock)
+    with lock:
+        cfg=rules(db,gid)
+    bands=' '.join(f'{rep}/{level}' for level,rep in cfg['bands'])
+    return (f'⚙️ Настройки налогов\n'
+        f'🏅 Уровни: {bands}\n'
+        f'📈 Между порогами: {"плавный рост" if cfg["interpolate"] else "только пороги"}\n'
+        f'🪙 За уровень: {cfg["gold_rate"]}; максимум: {cfg["gold_cap"]}\n'
+        f'📦 1 мешок: {cfg["bag_rep"]} репутации\n\n'
+        'ГМ/Кодер в ЛС:\n'
+        '/налог уровни репа 5/30 10/100 15/200 20/250 25/300\n'
+        '/налог шаг 0 (без промежуточного роста), /налог шаг 1 (плавно)\n'
+        '/налог золото 100\n/налог лимит золото 50000\n'
+        'Для подтверждения: перешли один оригинальный игровой лог '
+        'WellDungeon с подписью /налог VK_ID. Игрок: /налог.')
+
+
+def originals(message):
+    result=[]
+    nodes=list(message.get('fwd_messages') or [])
+    if message.get('reply_message'):
+        nodes.append(message['reply_message'])
+    for node in nodes[:20]:
+        if not isinstance(node,dict):
+            continue
+        if int(node.get('from_id') or 0)!=GAME_VK_ID:
+            continue
+        text=str(node.get('text') or '')
+        stamp=int(node.get('date') or 0)
+        mid=int(node.get('id') or node.get('conversation_message_id') or 0)
+        if text and (stamp or mid):
+            result.append((text,stamp,mid))
+    return result
+
+
+def parse_log(text):
+    lower=text.casefold()
+    if re.search(r'вы\s+(?:взяли|получили)\s+со\s+склада',lower):
+        return None
+    if re.search(r'меш(?:ок|ка|ков)\s+элитных\s+трофеев',lower):
+        if not re.search(r'положил|передал|сдал|вн[её]с|отправил',lower):
+            return None
+        match=(re.search(r'(\d+)\s*\*?\s*меш(?:ок|ка|ков)\s+элитных\s+трофеев',lower)
+               or re.search(r'меш(?:ок|ка|ков)\s+элитных\s+трофеев\s*[:—-]?\s*(\d+)',lower))
+        if match and 1<=int(match[1])<=999:
+            return 'bag',int(match[1])
+    match=re.search(r'положил[аи]?\s+([\d\s]+)\s+золота\s+в\s+казну',lower)
+    if match:
+        amount=int(match[1].replace(' ',''))
+        if 1<=amount<=10000000:
+            return 'gold',amount
+    match=re.search(r'элитных\s+трофеев\s+сдано\s+в\s+гильдию\s*:\s*(\d+)',lower)
+    if match:
+        return 'counter',int(match[1])
+    return None
+
+
+def player_from_log(db,gid,message,command):
+    matched=re.fullmatch(r'/?налог\s+(\d{5,12})',command,re.I)
+    if matched:
+        return int(matched[1])
+    reply=message.get('reply_message') or {}
+    if int(reply.get('from_id') or 0)>0:
+        return int(reply['from_id'])
+    for body,_,_ in originals(message):
+        match=re.search(r'^\s*([^\n,]{2,75}),\s*Вы\b',body)
+        if match:
+            nick=match[1].strip()
+            try:
+                rows=db.execute("""SELECT DISTINCT vk_id FROM observed_guild_players
+                  WHERE chat_guild_id=? AND nickname=? COLLATE NOCASE AND vk_id>0""",
+                  (gid,nick)).fetchall()
+                if len(rows)==1:
+                    return int(rows[0][0])
+            except Exception:
+                pass
+    return None
+
+
+def accept_log(db,lock,gid,actor,message,command):
+    ensure_schema(db,lock)
+    with lock:
+        entries=originals(message)
+        if len(entries)!=1:
+            return '❌ Перешли ровно один оригинальный лог «Воплощение Смотрителя» с датой/ID.'
+        target=player_from_log(db,gid,message,command)
+        if not target:
+            return '❌ Не найден игрок. Перешли лог с подписью /налог VK_ID.'
+        if not db.execute('SELECT 1 FROM members WHERE guild_id=? AND vk_id=?',(gid,target)).fetchone():
+            return '❌ Игрок не зарегистрирован в этой ГИ.'
+        body,stamp,mid=entries[0]
+        parsed=parse_log(body)
+        if not parsed:
+            return '❌ Не подтверждена сдача элитных трофеев или золота; ничего не начислено.'
+        kind,number=parsed
+        key=hashlib.sha256(f'{GAME_VK_ID}|{stamp}|{mid}|{body}'.encode()).hexdigest()
+        if db.execute('SELECT 1 FROM guild_tax_receipts WHERE guild_id=? AND source_key=?',(gid,key)).fetchone():
+            return '♻️ Этот лог уже учтён. Повторного начисления нет.'
+        if kind=='counter':
+            row=db.execute('SELECT last_total FROM guild_tax_rep_snapshots WHERE guild_id=? AND player_id=?',(gid,target)).fetchone()
+            if row is None:
+                db.execute('INSERT INTO guild_tax_rep_snapshots VALUES(?,?,?)',(gid,target,number))
+                db.commit()
+                return 'ℹ️ Первая запись элитных трофеев сохранена как исходная. Начисления нет.'
+            if number<=row[0]:
+                return '⚠️ Счётчик элитных трофеев не вырос, начисление не сделано.'
+            amount=number-row[0]
+            db.execute('UPDATE guild_tax_rep_snapshots SET last_total=? WHERE guild_id=? AND player_id=?',(number,gid,target))
+            kind='rep'
+        elif kind=='bag':
+            amount=number*rules(db,gid)['bag_rep']
+            kind='rep'
+        else:
+            amount=number
+        db.execute('INSERT INTO guild_tax_receipts VALUES(?,?,?,?,?,?,?,?)',
+                   (gid,key,target,current_week(),kind,amount,actor,
+                    dt.datetime.now(dt.timezone.utc).isoformat()))
+        # Never change balance_shards or balance1/2/3.
+        col='tax_gold' if kind=='gold' else 'tax_trophies'
+        db.execute(f'UPDATE members SET {col}={col}+? WHERE guild_id=? AND vk_id=?',
+                   (amount,gid,target))
+        db.commit()
+    return f'✅ Налог [id{target}|игрок]: +{amount} {"🪙" if kind=="gold" else "🏅"}\n'+account_text(db,lock,gid,target)
+
+
+def handle(db,lock,gid,actor,message,admin):
+    """Return user response for tax commands, or None for other commands."""
+    command=str(message.get('text') or '').strip()
+    lower=command.casefold().lstrip('/')
+    if not (lower in ('налог','мой налог','налоги') or lower.startswith('налог ')):
+        return None
+    ensure_schema(db,lock)
+    if lower in ('налог','мой налог'):
+        if admin and originals(message):
+            return accept_log(db,lock,gid,actor,message,command)
+        return account_text(db,lock,gid,actor)
+    if lower in ('налог настройки','налог помощь'):
+        return settings_text(db,lock,gid)
+    if not admin:
+        return '⛔ Управлять налогами может только ГМ или Кодер.'
+    match=re.fullmatch(r'/?налог\s+уровни\s+репа\s+(.+)',command,re.I)
+    if match:
+        data=match[1].split()
+        mode=None
+        if data and data[-1] in ('0','1'):
+            mode=bool(int(data.pop()))
+        bands=[]
+        for part in data:
+            p=re.fullmatch(r'(\d{1,5})/(\d{1,5})',part)
+            if not p:
+                return '❌ Пример: /налог уровни репа 5/30 10/100 15/200 20/250 25/300'
+            amount,level=map(int,p.groups())
+            if not (1<=level<=100000 and 0<=amount<=10000):
+                return '❌ Порог или сумма вне диапазона.'
+            bands.append([level,amount])
+        if not bands or bands!=sorted(bands) or len({x[0] for x in bands})!=len(bands) or len(bands)>25:
+            return '❌ Уровни должны строго возрастать.'
+        save_rules(db,lock,gid,bands=bands,**({'interpolate':mode} if mode is not None else {}))
+        return '✅ Уровни налогов сохранены.\n'+settings_text(db,lock,gid)
+    match=re.fullmatch(r'/?налог\s+шаг\s+([01])',command,re.I)
+    if match:
+        save_rules(db,lock,gid,interpolate=bool(int(match[1])))
+        return '✅ '+('Плавный рост включён.' if match[1]=='1' else 'Плавный рост отключён.')
+    match=re.fullmatch(r'/?налог\s+золото\s+(\d{1,7})',command,re.I)
+    if match:
+        save_rules(db,lock,gid,gold_rate=int(match[1]))
+        return '✅ Золотой налог за уровень: '+match[1]
+    match=re.fullmatch(r'/?налог\s+лимит\s+золото\s+(\d{1,9})',command,re.I)
+    if match:
+        save_rules(db,lock,gid,gold_cap=int(match[1]))
+        return '✅ Максимальный золотой налог: '+match[1]
+    if (re.fullmatch(r'/?налог\s+\d{5,12}',command,re.I)
+        or lower=='налог') and originals(message):
+        return accept_log(db,lock,gid,actor,message,command)
+    if lower=='налоги':
+        with lock:
+            users=db.execute('SELECT vk_id FROM members WHERE guild_id=? ORDER BY vk_id LIMIT 60',(gid,)).fetchall()
+        lines=['📋 Налоговые счета:']
+        for (uid,) in users:
+            lvl=player_level(db,gid,int(uid))
+            cfg=rules(db,gid)
+            goals=(elite_due(lvl,cfg),min(lvl*cfg['gold_rate'],cfg['gold_cap'])) if lvl else ('?','?')
+            lines.append(f'[id{uid}|Игрок] · ур. {lvl or "?"} · элитки {goals[0]} · золото {goals[1]}')
+        return '\n'.join(lines)[:3900]
+    return settings_text(db,lock,gid)
