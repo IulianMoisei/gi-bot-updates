@@ -257,17 +257,29 @@ def accept_log(db,lock,gid,actor,message,command):
                 cmid=int(n.get('conversation_message_id') or n.get('id') or 0)
                 if peer>=2000000000 and cmid:
                     keys.add(f'vk:{peer}:{cmid}')
-            if len(keys)!=1:
-                return '❌ Не найден исходный банковский лог. Налог не начислен.'
-            src=keys.pop()
             try:
                 db.execute('BEGIN IMMEDIATE')
-                if is_bag:
-                    op=db.execute("SELECT owner_vk_id,slot,amount,status,quantity FROM guild_wd_warehouse_events WHERE guild_id=? AND source_key=? AND kind='deposit'",(gid,src)).fetchone()
-                    valid=op and op[3]=='credited' and int(op[4])==number and int(op[0])==target
-                else:
-                    op=db.execute("SELECT actor_vk_id,currency_slot,amount,status,game_amount,game_currency FROM guild_currency_ops WHERE guild_id=? AND source_key=? AND kind='treasury'",(gid,src)).fetchone()
-                    valid=op and op[3]=='completed' and int(op[4])==amount and op[5]=='золото' and int(op[0])==target
+                table='guild_wd_warehouse_events' if is_bag else 'guild_currency_ops'
+                columns='owner_vk_id,slot,amount,status,quantity' if is_bag else 'actor_vk_id,currency_slot,amount,status,game_amount,game_currency'
+                expected_status='credited' if is_bag else 'completed'
+                expected_kind='deposit' if is_bag else 'treasury'
+                expected_number=number if is_bag else amount
+                # A forwarded VK message may carry global id instead of chat cmid.
+                # Prefer exact source; otherwise require a unique same-player,
+                # same-amount journal entry close to the original event timestamp.
+                matches=[]
+                for candidate in keys:
+                    row=db.execute(f"SELECT {columns} FROM {table} WHERE guild_id=? AND source_key=? AND kind=?",(gid,candidate,expected_kind)).fetchone()
+                    if row and int(row[0] or 0)==target and int(row[4] or 0)==expected_number and (is_bag or row[5]=='золото'):
+                        matches.append((candidate,row))
+                if not matches and stamp and not is_bag:
+                    rows=db.execute("SELECT source_key,actor_vk_id,currency_slot,amount,status,game_amount,game_currency FROM guild_currency_ops WHERE guild_id=? AND kind='treasury' AND actor_vk_id=? AND game_amount=? AND game_currency='золото' AND created_at BETWEEN ? AND ?",(gid,target,amount,stamp-10,stamp+10)).fetchall()
+                    matches=[(r[0],tuple(r)[1:]) for r in rows]
+                if len(matches)!=1:
+                    db.rollback()
+                    return '❌ Не удалось однозначно найти исходную операцию. Баланс не изменён.'
+                src,op=matches[0]
+                valid=op[3]==expected_status
                 if not valid:
                     db.rollback()
                     return '❌ Не найдена соответствующая банковская операция или она уже переведена в налог.'
