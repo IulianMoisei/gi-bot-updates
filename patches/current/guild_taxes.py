@@ -242,7 +242,9 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
     with lock:
         entries=originals(message)
         if len(entries)!=1:
-            return '❌ Перешли ровно один оригинальный лог «Подземелья колодца» (vk.ru/welldungeon) с датой/ID.'
+            nodes=list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}]
+            authors=sorted({int(n.get('from_id') or 0) for n in nodes if isinstance(n,dict) and n.get('from_id')})
+            return f'❌ Лог не прошёл проверку. Ожидаемый ID: {trusted_sender(message)}; полученные ID: {authors}; подходящих логов: {len(entries)}.'
         body,stamp,mid=entries[0]
         if parse_log(body) and parse_log(body)[0]=='exchange':
             # Anonymous private exchange receipts cannot establish ownership in a forward.
@@ -370,6 +372,7 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
 def handle(db,lock,gid,actor,message,admin):
     """Return user response for tax commands, or None for other commands."""
     command=str(message.get('text') or '').strip()
+    if command.casefold()=='мой налог':return None
     lower=command.casefold().lstrip('/')
     if not (lower in ('налог','мой налог','налоги') or lower.startswith('налог ')):
         return None
