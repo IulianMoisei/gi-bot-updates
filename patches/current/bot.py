@@ -18,6 +18,7 @@ import guild_wd_warehouse_ledger
 import guild_limit_autoreturn
 import guild_player_profiles
 import guild_roster_stats
+import guild_taxes
 import guild_courier_transfers
 import guild_wd_chat_monitor
 import guild_warehouse_orders
@@ -745,8 +746,17 @@ def screen(g,uid,which,vk=None):
         for i in range(0,len(packed),2)]
   rows.append([button('◀ Стр. 1','categories') if page==2 else button('Стр. 2 ▶','categories:2')])
   return 'Выбор валюты для категорий (стр. '+str(page)+'/2):\n'+legend,rows+back('currency')
- if which=='tax':return header+'💰 Налоговая служба\nСбор: сб 08:00 — вс 23:59.\nДоступен только раздельный налог.',[[button('⚖️ Раздельный','tax', 'positive')],[button('📋 Разовый','tax_once:'+str(cfg.get('_rev',0)), 'secondary' if cfg['tax_cumulative'] else 'positive'),button('📋 Накопительный','tax_acc:'+str(cfg.get('_rev',0)),'positive' if cfg['tax_cumulative'] else 'secondary')],[togg('⚖️ Золото от элиток','tax_gold_elites',cfg)],[button('📌 Льготы/Штрафы','tax_penalties')],[button('⚙️ Настройка','tax_rules'),button('ℹ️ Помощь','help_taxes')]]+back('guild_settings')
- if which=='tax_rules':return ('💰 Параметры налогов:\nНормы элиток по уровням, множитель и максимум золота, апостолы, личные коэффициенты, дополнительные налоги и льготы.\nРасчёт и редактор норм пока не активированы — нельзя начислять фиктивные долги.'),back('tax')
+ if which=='tax':
+  return (header+'💰 Налоговая служба\n📅 Учёт по неделям.\n🏅 Элитки и 🪙 золото отдельно.\nСбор из подтверждённых логов ГМ.',[
+    [button('💰 Мой налог','tax_account')],
+    [button('📋 Налоговые счета','tax_list'),button('⚙️ Настройки','tax_rules')],
+    [button('📌 Льготы/Штрафы','tax_penalties'),button('ℹ️ Помощь','help_taxes')]
+   ]+back('guild_settings'))
+ if which=='tax_rules':return guild_taxes.settings_text(DB,LOCK,g['id']),back('tax')
+ if which=='tax_account':return guild_taxes.account_text(DB,LOCK,g['id'],uid),back('tax')
+ if which=='tax_list':
+  answer=guild_taxes.handle(DB,LOCK,g['id'],uid,{'text':'/налоги'},has(g['id'],uid,'ГМ'))
+  return answer or 'Налоговая ведомость недоступна.',back('tax')
  if which=='tax_penalties':
   rows=tax_multiplier_rows(g['id'])
   lines=['🌟 Список людей, имеющих персональные налоговые множители:']
@@ -1088,6 +1098,12 @@ def dm(vk,m,edit_cmid=None):
    return send(vk,peer,'❌ Обновление не принято: '+str(exc)[:240])
  if t in ('/кодер','кодер'):
   return send(vk,peer,(f'👑 Кодер подтверждён. VK ID: {uid}. Группа: {GROUP}.' if uid in CODER else f'⛔ VK ID {uid} не назначен Кодером.'))
+ if (t in ('налог','/налог','мой налог','/мой налог','/налоги','налоги')
+      or t.startswith('/налог ') or t.startswith('налог ')) and not t.startswith('/налог личные множители'):
+  tax_g=current_guild(uid)
+  if not tax_g:return send(vk,peer,'❌ Выбери гильдию для налогового счёта.')
+  tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,m,has(int(tax_g['id']),uid,'ГМ'))
+  if tax_result:return send(vk,peer,tax_result)
  if coder_market_command(vk,peer,uid,txt):return
  if re.match(r'^/?цена(?:\s|$)',txt,re.I):
   item=re.sub(r'^/?цена\s*','',txt,count=1,flags=re.I).strip()
@@ -1278,7 +1294,7 @@ def dm(vk,m,edit_cmid=None):
   title,rows=screen(g,uid,code,vk)
   return emit(vk,peer,title,rows)
  if code=='noop':return emit(vk,peer,'⚠️ Функция ещё не реализована.')
- if code in ('home','profile','help','settings','guild_settings','global','notice_settings','currency','currency_names','categories','categories:2','tax','tax_rules','tax_penalties','limits','limits_categories','limits_edit','access','help_general','help_taxes','help_siege','help_commands','help_admin','help_more','help_books','help_news','prefix_warehouse','prefix_command','auction','shard','commission') or code.startswith('limits_page:') or code.startswith('limits_cat:'):
+ if code in ('home','profile','help','settings','guild_settings','global','notice_settings','currency','currency_names','categories','categories:2','tax','tax_rules','tax_account','tax_list','tax_penalties','limits','limits_categories','limits_edit','access','help_general','help_taxes','help_siege','help_commands','help_admin','help_more','help_books','help_news','prefix_warehouse','prefix_command','auction','shard','commission') or code.startswith('limits_page:') or code.startswith('limits_cat:'):
   title,rows=screen(g,uid,code,vk);execute('INSERT INTO prefs(vk_id,guild_id,screen) VALUES(?,?,?) ON CONFLICT(vk_id) DO UPDATE SET screen=excluded.screen',(uid,g['id'],code));return emit(vk,peer,title,rows)
  return emit(vk,peer,'Неизвестная кнопка. /меню')
 
@@ -1884,6 +1900,10 @@ def chat(vk,m):
   try: reply_uid=int(reply.get('from_id') or 0)
   except (TypeError,ValueError): reply_uid=0
   if reply_uid>0:ensure_bank_account(g['id'],reply_uid)
+  if (lower in ('/налог','налог','/мой налог','мой налог','/налоги','налоги')
+      or lower.startswith('/налог ') or lower.startswith('налог ')) and not lower.startswith('/налог личные множители'):
+   answer=guild_taxes.handle(DB,LOCK,int(g['id']),uid,m,has(g['id'],uid,'ГМ'))
+   if answer:return send(vk,peer,answer)
   if guild_buffs.chat(vk,m,g,DB,LOCK,lambda message:send(vk,peer,message),has,member,WD_TOKEN,coder_ids=CODER):return
  # No account balance can be credited from ordinary player messages, forwarded
  # logs, direct messages or unregistered chats. Only ORIGINAL game messages
