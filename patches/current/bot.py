@@ -1106,7 +1106,9 @@ def dm(vk,m,edit_cmid=None):
       or t.startswith('/налог ') or t.startswith('налог ')) and not t.startswith('/налог личные множители'):
   tax_g=current_guild(uid)
   if not tax_g:return send(vk,peer,'❌ Выбери гильдию для налогового счёта.')
-  tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,m,has(int(tax_g['id']),uid,'ГМ'))
+  if t in ('мой налог','/мой налог'):return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(tax_g['id']),uid))
+  tax_message=dict(m,_verified_tax_sender=official_wd_sender(vk))
+  tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,tax_message,has(int(tax_g['id']),uid,'ГМ'))
   if tax_result:return send(vk,peer,tax_result)
   if t in ('налог','/налог'):return
  if coder_market_command(vk,peer,uid,txt):return
@@ -1907,7 +1909,9 @@ def chat(vk,m):
   if reply_uid>0:ensure_bank_account(g['id'],reply_uid)
   if (lower in ('/налог','налог','/мой налог','мой налог','/налоги','налоги')
       or lower.startswith('/налог ') or lower.startswith('налог ')) and not lower.startswith('/налог личные множители'):
-   answer=guild_taxes.handle(DB,LOCK,int(g['id']),uid,m,has(g['id'],uid,'ГМ'))
+   if lower in ('мой налог','/мой налог'):return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(g['id']),uid))
+   tax_message=dict(m,_verified_tax_sender=official_wd_sender(vk))
+   answer=guild_taxes.handle(DB,LOCK,int(g['id']),uid,tax_message,has(g['id'],uid,'ГМ'))
    if answer:return send(vk,peer,answer)
    if lower in ('налог','/налог'):return
   if guild_buffs.chat(vk,m,g,DB,LOCK,lambda message:send(vk,peer,message),has,member,WD_TOKEN,coder_ids=CODER):return
