@@ -210,7 +210,7 @@ def player_from_log(db,gid,message,command):
     return None
 
 
-def accept_log(db,lock,gid,actor,message,command):
+def accept_log(db,lock,gid,actor,message,command,admin=False):
     ensure_schema(db,lock)
     with lock:
         entries=originals(message)
@@ -219,6 +219,8 @@ def accept_log(db,lock,gid,actor,message,command):
         target=player_from_log(db,gid,message,command)
         if not target:
             return '❌ Не найден игрок. Перешли лог с подписью /налог VK_ID.'
+        if not admin and target!=actor:
+            return '⛔ Можно сдавать налог только по своему логу.'
         if not db.execute('SELECT 1 FROM members WHERE guild_id=? AND vk_id=?',(gid,target)).fetchone():
             return '❌ Игрок не зарегистрирован в этой ГИ.'
         body,stamp,mid=entries[0]
@@ -320,8 +322,8 @@ def handle(db,lock,gid,actor,message,admin):
         return None
     ensure_schema(db,lock)
     if lower in ('налог','мой налог'):
-        if admin and originals(message):
-            return accept_log(db,lock,gid,actor,message,command)
+        if lower=='налог' and originals(message):
+            return accept_log(db,lock,gid,actor,message,command,admin)
         return account_text(db,lock,gid,actor)
     if lower in ('налог настройки','налог помощь'):
         return settings_text(db,lock,gid)
@@ -360,7 +362,7 @@ def handle(db,lock,gid,actor,message,admin):
         return '✅ Максимальный золотой налог: '+match[1]
     if (re.fullmatch(r'/?налог\s+\d{5,12}',command,re.I)
         or lower=='налог') and originals(message):
-        return accept_log(db,lock,gid,actor,message,command)
+        return accept_log(db,lock,gid,actor,message,command,admin)
     if lower=='налоги':
         with lock:
             users=db.execute('SELECT vk_id FROM members WHERE guild_id=? ORDER BY vk_id LIMIT 60',(gid,)).fetchall()
