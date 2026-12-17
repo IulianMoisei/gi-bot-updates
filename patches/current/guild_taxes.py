@@ -102,14 +102,19 @@ def account_text(db, lock, gid, uid):
     elite=int(totals.get('rep',0))
     goal_gold=min(level*cfg['gold_rate'],cfg['gold_cap']) if level else None
     goal_elite=elite_due(level,cfg) if level else None
-    return (f'💰 Налоговый счёт за неделю с {current_week()}\n'
+    start=dt.date.fromisoformat(current_week())
+    end=start+dt.timedelta(days=6)
+    period=start.strftime('%Y.%m.%d')+'-'+end.strftime('%d' if (start.year,start.month)==(end.year,end.month) else '%m.%d' if start.year==end.year else '%Y.%m.%d')
+    remaining=max(0,goal_elite-elite) if goal_elite is not None else None
+    bag=max(1,int(cfg['bag_rep']))
+    bags=(remaining+bag-1)//bag if remaining is not None else '?'
+    return (f'💰 Налоговый счёт за неделю с {period}\n'
         f'💀 Уровень: {level or "неизвестен"}\n'
         f'🏅 Элитки: {elite}/{goal_elite if goal_elite is not None else "?"}\n'
-        f'🪙 Золото: {gold}/{goal_gold if goal_gold is not None else "?"}\n'
-        f'\nОсталось сдать:\n🏅 Элитки: {max(0,goal_elite-elite) if goal_elite is not None else "?"}\n'
-        f'🪙 Золото: {max(0,goal_gold-gold) if goal_gold is not None else "?"}\n'
-        f'📦 Один мешок элитных трофеев = {cfg["bag_rep"]} репутации.\n'
-        'Это учёт налогов, а не перевод валюты из банка ГИ.')
+        f'🪙 Золото: {gold}/{goal_gold if goal_gold is not None else "?"}\n\n'
+        f'📌Осталось сдать:\n'
+        f'🏅 Элитки: {remaining if remaining is not None else "?"}/{bags} 📦мэт\n'
+        f'🪙 Золото:{max(0,goal_gold-gold) if goal_gold is not None else "?"}🌕')
 
 
 def receipt_text(db, lock, gid, uid, kind, amount):
