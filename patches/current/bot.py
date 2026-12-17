@@ -1107,7 +1107,7 @@ def dm(vk,m,edit_cmid=None):
   tax_g=current_guild(uid)
   if not tax_g:return send(vk,peer,'❌ Выбери гильдию для налогового счёта.')
   if t in ('/мой налог',):return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(tax_g['id']),uid))
-  tax_message=dict(m,_verified_tax_sender=tax_game_sender(vk))
+  tax_message=dict(m,_verified_tax_sender=-182985865)
   tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,tax_message,has(int(tax_g['id']),uid,'ГМ'))
   if tax_result:return send(vk,peer,tax_result)
   if t in ('налог','/налог'):return
@@ -1907,6 +1907,14 @@ def guild_market_admin_command(vk,m,g,cfg,txt,was_prefixed):
 
 def chat(vk,m):
  uid=int(m['from_id']);peer=int(m['peer_id']);txt=(m.get('text') or '').strip();lower=txt.casefold();g=fetch('SELECT * FROM guilds WHERE chat_peer=?',(peer,))
+ if uid>0 and lower=='/мой налог':
+  if not g:return send(vk,peer,'❌ Эта беседа не подключена к ГИ.')
+  try:
+   answer=guild_taxes.account_text(DB,LOCK,int(g['id']),uid)
+   return send(vk,peer,answer)
+  except Exception:
+   LOG.exception('Personal tax account failed')
+   return send(vk,peer,'❌ Ошибка налогового счёта. Проверь logs/bot.log.')
  if g and uid>0:
   # A VK chat participant automatically receives a bank account.
   ensure_bank_account(g['id'],uid)
@@ -1921,7 +1929,7 @@ def chat(vk,m):
     except Exception:
      LOG.exception('Personal tax account failed')
      return send(vk,peer,'❌ Не удалось прочитать налоговый счёт. Проверь logs/bot.log.')
-   tax_message=dict(m,_verified_tax_sender=tax_game_sender(vk))
+   tax_message=dict(m,_verified_tax_sender=-182985865)
    answer=guild_taxes.handle(DB,LOCK,int(g['id']),uid,tax_message,has(g['id'],uid,'ГМ'))
    if answer:return send(vk,peer,answer)
    if lower in ('налог','/налог'):return
