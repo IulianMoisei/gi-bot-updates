@@ -1102,12 +1102,12 @@ def dm(vk,m,edit_cmid=None):
    return send(vk,peer,'❌ Обновление не принято: '+str(exc)[:240])
  if t in ('/кодер','кодер'):
   return send(vk,peer,(f'👑 Кодер подтверждён. VK ID: {uid}. Группа: {GROUP}.' if uid in CODER else f'⛔ VK ID {uid} не назначен Кодером.'))
- if (t in ('налог','/налог','мой налог','/мой налог','/налоги','налоги')
+ if (t in ('налог','/налог','/мой налог','/налоги','налоги')
       or t.startswith('/налог ') or t.startswith('налог ')) and not t.startswith('/налог личные множители'):
   tax_g=current_guild(uid)
   if not tax_g:return send(vk,peer,'❌ Выбери гильдию для налогового счёта.')
-  if t in ('мой налог','/мой налог'):return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(tax_g['id']),uid))
-  tax_message=dict(m,_verified_tax_sender=official_wd_sender(vk))
+  if t in ('/мой налог',):return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(tax_g['id']),uid))
+  tax_message=dict(m,_verified_tax_sender=tax_game_sender(vk))
   tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,tax_message,has(int(tax_g['id']),uid,'ГМ'))
   if tax_result:return send(vk,peer,tax_result)
   if t in ('налог','/налог'):return
@@ -1329,6 +1329,13 @@ def official_wd_sender(vk):
    return _WD_VK_ID
  except Exception:LOG.warning('Could not verify vk.ru/welldungeon group sender; specify WD_VK_GROUP_ID')
  return None
+
+def tax_game_sender(vk):
+ try:
+  found=vk.utils.resolveScreenName(screen_name='welldungeon')
+  if found and found.get('type')=='group':return -int(found['object_id'])
+ except Exception:pass
+ return official_wd_sender(vk)
 
 def _hint_payloads(message):
  """Only puzzle forwards attached to THIS message; never follow reply_message."""
@@ -1907,10 +1914,14 @@ def chat(vk,m):
   try: reply_uid=int(reply.get('from_id') or 0)
   except (TypeError,ValueError): reply_uid=0
   if reply_uid>0:ensure_bank_account(g['id'],reply_uid)
-  if (lower in ('/налог','налог','/мой налог','мой налог','/налоги','налоги')
+  if (lower in ('/налог','налог','/мой налог','/налоги','налоги')
       or lower.startswith('/налог ') or lower.startswith('налог ')) and not lower.startswith('/налог личные множители'):
-   if lower in ('мой налог','/мой налог'):return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(g['id']),uid))
-   tax_message=dict(m,_verified_tax_sender=official_wd_sender(vk))
+   if lower=='/мой налог':
+    try:return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(g['id']),uid))
+    except Exception:
+     LOG.exception('Personal tax account failed')
+     return send(vk,peer,'❌ Не удалось прочитать налоговый счёт. Проверь logs/bot.log.')
+   tax_message=dict(m,_verified_tax_sender=tax_game_sender(vk))
    answer=guild_taxes.handle(DB,LOCK,int(g['id']),uid,tax_message,has(g['id'],uid,'ГМ'))
    if answer:return send(vk,peer,answer)
    if lower in ('налог','/налог'):return
