@@ -207,7 +207,7 @@ def player_from_log(db,gid,message,command):
                 except Exception:
                     pass
                 try:
-                    row=db.execute("SELECT owner_vk_id FROM guild_wd_warehouse_events WHERE guild_id=? AND source_key=? AND kind='deposit' AND status='credited'",(gid,f'vk:{peer}:{cmid}')).fetchone()
+                    row=db.execute("SELECT owner_vk_id FROM guild_wd_warehouse_events WHERE guild_id=? AND source_key=? AND kind='deposit' AND status IN ('credited','staff_no_balance_change')",(gid,f'vk:{peer}:{cmid}')).fetchone()
                     if row and row[0]: return int(row[0])
                 except Exception:
                     pass
@@ -310,17 +310,19 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
                     db.rollback()
                     return '❌ Не удалось однозначно найти исходную операцию. Баланс не изменён.'
                 src,op=matches[0]
-                valid=op[3]==expected_status
+                staff_free=is_bag and op[3]=='staff_no_balance_change' and op[2] is not None and float(op[2])==0
+                valid=op[3]==expected_status or staff_free
                 if not valid:
                     db.rollback()
                     return '❌ Не найдена соответствующая банковская операция или она уже переведена в налог.'
-                fields={0:'balance_shards',1:'balance1',2:'balance2',3:'balance3'}
-                field=fields[int(op[1])]
                 reward=float(op[2])
-                if reward<=0:
-                    db.rollback()
-                    return '❌ Некорректная сумма банковской операции.'
-                db.execute(f'UPDATE members SET {field}=ROUND({field}-?,2) WHERE guild_id=? AND vk_id=?',(reward,gid,target))
+                if not staff_free:
+                    fields={0:'balance_shards',1:'balance1',2:'balance2',3:'balance3'}
+                    field=fields[int(op[1])]
+                    if reward<=0:
+                        db.rollback()
+                        return '❌ Некорректная сумма банковской операции.'
+                    db.execute(f'UPDATE members SET {field}=ROUND({field}-?,2) WHERE guild_id=? AND vk_id=?',(reward,gid,target))
                 table='guild_wd_warehouse_events' if is_bag else 'guild_currency_ops'
                 db.execute(f"UPDATE {table} SET status='tax_reclassified' WHERE guild_id=? AND source_key=?",(gid,src))
                 db.execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',(gid,actor,'tax_wallet_reclassification',f'{src}; player={target}; slot={op[1]}; debit={reward}; gold={amount}'))
