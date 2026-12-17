@@ -183,6 +183,8 @@ def parse_log(text):
         amount=int(match[1].replace(' ',''))
         if 1<=amount<=10000000:
             return 'gold',amount
+    match=re.search(r'вы\s+успешно\s+обменяли\s+элитные\s+трофеи\s*\((\d+)\)\s+на\s+репутацию\s+гильдии',lower)
+    if match and 1<=int(match[1])<=100000:return 'exchange',int(match[1])
     match=re.search(r'элитных\s+трофеев\s+сдано\s+в\s+гильдию\s*:\s*(\d+)',lower)
     if match:
         return 'counter',int(match[1])
@@ -237,7 +239,17 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
         entries=originals(message)
         if len(entries)!=1:
             return '❌ Перешли ровно один оригинальный лог «Воплощение Смотрителя» с датой/ID.'
-        target=player_from_log(db,gid,message,command)
+        body,stamp,mid=entries[0]
+        if parse_log(body) and parse_log(body)[0]=='exchange':
+            # Anonymous private exchange receipts cannot establish ownership in a forward.
+            # Require the original game reply to identify its recipient.
+            nodes=list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}]
+            owners={int((n.get('reply_message') or {}).get('from_id') or 0) for n in nodes if n.get('text')==body and int(n.get('from_id') or 0)==GAME_VK_ID}
+            owners={x for x in owners if x>0}
+            if len(owners)!=1:return '❌ Лог обмена не содержит подтверждённого владельца. Начисление не выполнено.'
+            target=owners.pop()
+        else:
+            target=player_from_log(db,gid,message,command)
         if not target:
             return '❌ Не найден игрок. Перешли лог с подписью /налог VK_ID.'
         if not admin and target!=actor:
@@ -263,6 +275,9 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
                 return '⚠️ Счётчик элитных трофеев не вырос, начисление не сделано.'
             amount=number-row[0]
             db.execute('UPDATE guild_tax_rep_snapshots SET last_total=? WHERE guild_id=? AND player_id=?',(number,gid,target))
+            kind='rep'
+        elif kind=='exchange':
+            amount=number
             kind='rep'
         elif kind=='bag':
             amount=number*rules(db,gid)['bag_rep']
@@ -355,7 +370,7 @@ def handle(db,lock,gid,actor,message,admin):
         return None
     ensure_schema(db,lock)
     if lower in ('налог','мой налог'):
-        if lower=='налог' and originals(message):
+        if lower=='налог' and (message.get('fwd_messages') or message.get('reply_message')):
             return accept_log(db,lock,gid,actor,message,command,admin)
         if lower=='налог':return None
         return account_text(db,lock,gid,actor)
