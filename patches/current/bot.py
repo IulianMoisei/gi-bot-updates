@@ -562,7 +562,12 @@ def warehouse_limit_display(cfg):
   warning='⚠️ Не удалось открыть реестр предметов. Показаны сохранённые лимиты.'
 
  limited=[];unlimited=[]
+ # Hide these soul consumables in the limits menu only.
+ # Do not change their registry entries or warehouse enforcement rules.
+ hidden_in_limits_view={'флакон души','осколки души'}
  for cat,name in items.values():
+  if limit_normalize(name) in hidden_in_limits_view:
+   continue
   amount=effective(cat,name)
   if amount>=0:limited.append((cat,name,amount))
   else:unlimited.append((cat,name))
