@@ -997,17 +997,37 @@ def handle_limits_command(vk, peer, uid, g, txt, respond):
    n=int(raw)
    if cat is None:raise ValueError('Категория не распознана; укажи Категория/Предмет/Лимит')
    if not title or len(title)>100 or n < -1 or n>1000000:raise ValueError('Неправильное название или лимит')
+   # Normalize known historical typo in the market catalog; all five small
+   # ring names from /лимит предметов must match their price cards.
+   if cat=='Кольца' and limit_normalize(title)=='малое кольцо концентраций':
+    title='Малое кольцо концентрации'
    changes[cat+'/'+title]=n
   except (ValueError,TypeError) as exc:errors.append(line[:70]+' — '+str(exc))
  if errors:
   return respond('❌ Лимиты не изменены. Исправь строки:\n'+'\n'.join(errors[:12]))
- cfg['item_limits'].update(changes)
- savecfg(g['id'],cfg,uid,'limits')
- return respond(f'✅ Лимиты сохранены: {len(changes)}\nЗначение -1 отключает ограничение.\nАвтоматическое внесение/возврат по этим настройкам отдельно требует подтверждённой передачи и WD-прав.')
+ # Read the newest settings under lock: don't replace a concurrent edit
+ # with a stale snapshot carried by the current VK event.
+ with LOCK:
+  newest=DB.execute('SELECT settings FROM guilds WHERE id=?',(g['id'],)).fetchone()
+  if newest is None:return respond('❌ Гильдия не найдена.')
+  latest=json.loads(newest['settings'])
+  stored=latest.get('item_limits') or {}
+  if not isinstance(stored,dict):stored={}
+  # Drop obsolete spelling if the corrected canonical ring is supplied.
+  if 'Кольца/Малое кольцо концентрации' in changes or 'Кольца/малое кольцо концентрации' in changes:
+   for key in list(stored):
+    if str(key).casefold()=='кольца/малое кольцо концентраций':
+     stored.pop(key,None)
+  stored.update(changes)
+  latest['item_limits']=stored
+  savecfg(g['id'],latest,uid,'limits')
+ details='\n'.join(f'• {key.split("/",1)[1]}: {value} шт.' if value>=0 else f'• {key.split("/",1)[1]}: без лимита' for key,value in changes.items())
+ return respond(f'✅ Лимиты сохранены: {len(changes)}\n{details}\nЗначение -1 отключает ограничение.')
 
 def guild_market_price(query,g):
  """Read-only quote with real warehouse inventory (if available)."""
- cfg=jcfg(g)
+ fresh=fetch('SELECT * FROM guilds WHERE id=?',(g['id'],))
+ cfg=jcfg(fresh or g)
  item,error=guild_market_controls.quote_any_item(query,int(g["id"]))
  if item is None:
   if error=='ambiguous':
