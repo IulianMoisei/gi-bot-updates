@@ -149,6 +149,10 @@ def settings_text(db,lock,gid):
         'WellDungeon с подписью /налог VK_ID. Игрок: /налог с игровым логом.')
 
 
+def trusted_sender(message):
+    return int(message.get('_verified_tax_sender') or GAME_VK_ID)
+
+
 def originals(message):
     result=[]
     nodes=list(message.get('fwd_messages') or [])
@@ -157,7 +161,7 @@ def originals(message):
     for node in nodes[:20]:
         if not isinstance(node,dict):
             continue
-        if int(node.get('from_id') or 0)!=GAME_VK_ID:
+        if int(node.get('from_id') or 0)!=trusted_sender(message):
             continue
         text=str(node.get('text') or '')
         stamp=int(node.get('date') or 0)
@@ -238,13 +242,13 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
     with lock:
         entries=originals(message)
         if len(entries)!=1:
-            return '❌ Перешли ровно один оригинальный лог «Воплощение Смотрителя» с датой/ID.'
+            return '❌ Перешли ровно один оригинальный лог «Подземелья колодца» (vk.ru/welldungeon) с датой/ID.'
         body,stamp,mid=entries[0]
         if parse_log(body) and parse_log(body)[0]=='exchange':
             # Anonymous private exchange receipts cannot establish ownership in a forward.
             # Require the original game reply to identify its recipient.
             nodes=list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}]
-            owners={int((n.get('reply_message') or {}).get('from_id') or 0) for n in nodes if n.get('text')==body and int(n.get('from_id') or 0)==GAME_VK_ID}
+            owners={int((n.get('reply_message') or {}).get('from_id') or 0) for n in nodes if n.get('text')==body and int(n.get('from_id') or 0)==trusted_sender(message)}
             owners={x for x in owners if x>0}
             if len(owners)!=1:return '❌ Лог обмена не содержит подтверждённого владельца. Начисление не выполнено.'
             target=owners.pop()
@@ -262,8 +266,9 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
             return '❌ Не подтверждена сдача элитных трофеев или золота; ничего не начислено.'
         kind,number=parsed
         is_bag=kind=='bag'
-        key=hashlib.sha256(f'{GAME_VK_ID}|{stamp}|{mid}|{body}'.encode()).hexdigest()
-        if db.execute('SELECT 1 FROM guild_tax_receipts WHERE guild_id=? AND source_key=?',(gid,key)).fetchone():
+        key=hashlib.sha256(f'{trusted_sender(message)}|{stamp}|{mid}|{body}'.encode()).hexdigest()
+        legacy_key=hashlib.sha256(f'{GAME_VK_ID}|{stamp}|{mid}|{body}'.encode()).hexdigest()
+        if db.execute('SELECT 1 FROM guild_tax_receipts WHERE guild_id=? AND source_key IN (?,?)',(gid,key,legacy_key)).fetchone():
             return '♻️ Этот лог уже учтён. Повторного начисления нет.'
         if kind=='counter':
             row=db.execute('SELECT last_total FROM guild_tax_rep_snapshots WHERE guild_id=? AND player_id=?',(gid,target)).fetchone()
@@ -289,7 +294,7 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
             node=(list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}])
             keys=set()
             for n in node:
-                if n.get('text')!=body or int(n.get('from_id') or 0)!=GAME_VK_ID:
+                if n.get('text')!=body or int(n.get('from_id') or 0)!=trusted_sender(message):
                     continue
                 peer=int(n.get('peer_id') or message.get('peer_id') or 0)
                 cmid=int(n.get('conversation_message_id') or n.get('id') or 0)
