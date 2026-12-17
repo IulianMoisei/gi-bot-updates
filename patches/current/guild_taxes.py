@@ -156,8 +156,16 @@ def settings_text(db,lock,gid):
         'WellDungeon с подписью /налог VK_ID. Игрок: /налог с игровым логом.')
 
 
+WAREHOUSE_VK_ID = -183040898
+
 def trusted_sender(message):
     return GAME_VK_ID
+
+def allowed_source(node):
+    sender=int(node.get('from_id') or 0)
+    parsed=parse_log(str(node.get('text') or ''))
+    if sender==WAREHOUSE_VK_ID:return bool(parsed and parsed[0] in ('bag','gold'))
+    return sender==GAME_VK_ID and bool(parsed and parsed[0] in ('exchange','counter'))
 
 
 def originals(message):
@@ -168,7 +176,7 @@ def originals(message):
     for node in nodes[:20]:
         if not isinstance(node,dict):
             continue
-        if int(node.get('from_id') or 0)!=trusted_sender(message):
+        if not allowed_source(node):
             continue
         text=str(node.get('text') or '')
         stamp=int(node.get('date') or 0)
@@ -183,7 +191,7 @@ def parse_log(text):
     if re.search(r'вы\s+(?:взяли|получили)\s+со\s+склада',lower):
         return None
     if re.search(r'меш(?:ок|ка|ков)\s+элитных\s+трофеев',lower):
-        if not re.search(r'положил|передал|сдал|вн[её]с|отправил',lower):
+        if not re.search(r'вы\s+положили\s+на\s+склад',lower):
             return None
         match=(re.search(r'(\d+)\s*[*×xх]?\s*меш(?:ок|ка|ков)\s+элитных\s+трофеев',lower)
                or re.search(r'меш(?:ок|ка|ков)\s+элитных\s+трофеев\s*[:—-]?\s*(\d+)',lower))
@@ -247,11 +255,14 @@ def player_from_log(db,gid,message,command):
 def accept_log(db,lock,gid,actor,message,command,admin=False):
     ensure_schema(db,lock)
     with lock:
+        nodes=list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}]
+        if any(int(n.get('from_id') or 0)==WAREHOUSE_VK_ID and re.search(r'вы\s+(?:взяли|получили)\s+со\s+склада',str(n.get('text') or ''),re.I) for n in nodes):
+            return '❌ Взятие со склада не считается сдачей налога.'
         entries=originals(message)
         if len(entries)!=1:
             nodes=list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}]
             authors=sorted({int(n.get('from_id') or 0) for n in nodes if isinstance(n,dict) and n.get('from_id')})
-            return f'❌ Лог не прошёл проверку. Ожидаемый ID: {trusted_sender(message)}; полученные ID: {authors}; подходящих логов: {len(entries)}.'
+            return f'❌ Лог не прошёл проверку. Допустимые ID: {GAME_VK_ID}, {WAREHOUSE_VK_ID}; полученные ID: {authors}; подходящих логов: {len(entries)}.'
         body,stamp,mid=entries[0]
         if parse_log(body) and parse_log(body)[0]=='exchange':
             # Anonymous private exchange receipts cannot establish ownership in a forward.
@@ -303,7 +314,7 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
             node=(list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}])
             keys=set()
             for n in node:
-                if n.get('text')!=body or int(n.get('from_id') or 0)!=trusted_sender(message):
+                if n.get('text')!=body or not allowed_source(n):
                     continue
                 peer=int(n.get('peer_id') or message.get('peer_id') or 0)
                 cmid=int(n.get('conversation_message_id') or n.get('id') or 0)
