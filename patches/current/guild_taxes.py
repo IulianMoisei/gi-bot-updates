@@ -123,9 +123,9 @@ def receipt_text(db, lock, gid, uid, kind, amount):
                 name=re.sub(r'[\[\]|\r\n]','',str(row[0])).strip() or name
         except Exception:
             pass
-    return (f'💰 Налоговый счёт за неделю с {week} {end}\n'
-            f'🏧[id{uid}|{name}], налоговый счет пополнен на {amount}{"🌕" if kind=="gold" else "🏅"}\n'
-            f'💀 Уровень: {level or "неизвестен"}\n'
+    return (f'💰 Налоговый счёт за неделю с {week}/{end}\n\n'
+            f'🏧[id{uid}|{name}], налоговый счет пополнен на {amount}{"🌕" if kind=="gold" else "🏅"}\n\n'
+            f'💀 Уровень: {level or "неизвестен"}\n\n'
             f'Баланс: {int(totals.get("gold",0))}🌕 ⠀{int(totals.get("rep",0))}🏅')
 
 
