@@ -274,9 +274,19 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
                     row=db.execute(f"SELECT {columns} FROM {table} WHERE guild_id=? AND source_key=? AND kind=?",(gid,candidate,expected_kind)).fetchone()
                     if row and int(row[0] or 0)==target and int(row[4] or 0)==expected_number and (is_bag or row[5]=='золото'):
                         matches.append((candidate,row))
+                if not matches and stamp and is_bag:
+                    import guild_market_controls
+                    item=guild_market_controls.quote('Мешок элитных трофеев',gid)
+                    if item:
+                        rows=db.execute("SELECT source_key,owner_vk_id,slot,amount,status,quantity FROM guild_wd_warehouse_events WHERE guild_id=? AND kind='deposit' AND owner_vk_id=? AND item_id=? AND quantity=? AND ABS(CAST(strftime('%s',created_at) AS INTEGER)-?)<=10",(gid,target,int(item['item_id']),number,stamp)).fetchall()
+                        matches=[(r[0],tuple(r)[1:]) for r in rows]
                 if not matches and stamp and not is_bag:
-                    rows=db.execute("SELECT source_key,actor_vk_id,currency_slot,amount,status,game_amount,game_currency FROM guild_currency_ops WHERE guild_id=? AND kind='treasury' AND actor_vk_id=? AND game_amount=? AND game_currency='золото' AND created_at BETWEEN ? AND ?",(gid,target,amount,stamp-10,stamp+10)).fetchall()
+                    rows=db.execute("SELECT source_key,actor_vk_id,currency_slot,amount,status,game_amount,game_currency FROM guild_currency_ops WHERE guild_id=? AND kind='treasury' AND actor_vk_id=? AND game_amount=? AND game_currency='золото' AND ABS(COALESCE(CAST(strftime('%s',created_at) AS INTEGER),CAST(created_at AS INTEGER))-?)<=10",(gid,target,amount,stamp)).fetchall()
                     matches=[(r[0],tuple(r)[1:]) for r in rows]
+                if is_bag and matches:
+                    import guild_market_controls
+                    item=guild_market_controls.quote('Мешок элитных трофеев',gid)
+                    matches=[(k,r) for k,r in matches if item and db.execute('SELECT 1 FROM guild_wd_warehouse_events WHERE guild_id=? AND source_key=? AND item_id=?',(gid,k,int(item['item_id']))).fetchone()]
                 if len(matches)!=1:
                     db.rollback()
                     return '❌ Не удалось однозначно найти исходную операцию. Баланс не изменён.'
