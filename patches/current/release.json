@@ -1,7 +1,7 @@
 {
-  "version": "2026.12.17.8",
+  "version": "2026.12.17.9",
   "files": [
     "bot.py",
-    "guild_taxes.py"
+    "guild_receipt_fix.py"
   ]
 }
