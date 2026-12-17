@@ -1,6 +1,6 @@
 {
-  "version": "2026.12.17.1",
+  "version": "2026.12.17.2",
   "files": [
-    "update_channel.txt"
+    "bot.py"
   ]
 }
