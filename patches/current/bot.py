@@ -1026,6 +1026,24 @@ def handle_limits_command(vk, peer, uid, g, txt, respond):
 
 def guild_market_price(query,g):
  """Read-only quote with real warehouse inventory (if available)."""
+ # Upgrade the historical typo before quoting. It previously made the
+ # configured ring limit invisible to price, warehouse and auto-return.
+ with LOCK:
+  current=DB.execute('SELECT settings FROM guilds WHERE id=?',(g['id'],)).fetchone()
+  if current is not None:
+   stored=json.loads(current['settings'])
+   limits=stored.get('item_limits') or {}
+   if isinstance(limits,dict):
+    bad=[k for k in limits if str(k).casefold()=='кольца/малое кольцо концентраций']
+    canonical='Кольца/Малое кольцо концентрации'
+    if bad:
+     if not any(str(k).casefold()==canonical.casefold() for k in limits):
+      limits[canonical]=limits[bad[-1]]
+     for key in bad:limits.pop(key,None)
+     stored['item_limits']=limits
+     stored['_rev']=int(stored.get('_rev',0))+1
+     DB.execute('UPDATE guilds SET settings=? WHERE id=?',(json.dumps(stored,ensure_ascii=False),g['id']))
+     DB.commit()
  fresh=fetch('SELECT * FROM guilds WHERE id=?',(g['id'],))
  cfg=jcfg(fresh or g)
  item,error=guild_market_controls.quote_any_item(query,int(g["id"]))
