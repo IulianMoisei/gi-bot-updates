@@ -106,6 +106,8 @@ def account_text(db, lock, gid, uid):
         f'💀 Уровень: {level or "неизвестен"}\n'
         f'🏅 Элитки: {elite}/{goal_elite if goal_elite is not None else "?"}\n'
         f'🪙 Золото: {gold}/{goal_gold if goal_gold is not None else "?"}\n'
+        f'\nОсталось сдать:\n🏅 Элитки: {max(0,goal_elite-elite) if goal_elite is not None else "?"}\n'
+        f'🪙 Золото: {max(0,goal_gold-gold) if goal_gold is not None else "?"}\n'
         f'📦 Один мешок элитных трофеев = {cfg["bag_rep"]} репутации.\n'
         'Это учёт налогов, а не перевод валюты из банка ГИ.')
 
@@ -252,8 +254,8 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
             nodes=list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}]
             owners={int((n.get('reply_message') or {}).get('from_id') or 0) for n in nodes if n.get('text')==body and int(n.get('from_id') or 0)==trusted_sender(message)}
             owners={x for x in owners if x>0}
-            if len(owners)!=1:return '❌ Лог обмена не содержит подтверждённого владельца. Начисление не выполнено.'
-            target=owners.pop()
+            if len(owners)>1:return '❌ Неоднозначный владелец лога.'
+            target=owners.pop() if owners else actor
         else:
             target=player_from_log(db,gid,message,command)
         if not target:
