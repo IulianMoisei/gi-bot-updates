@@ -3126,6 +3126,14 @@ GAME_LEDGER_LANE=ThreadPoolExecutor(max_workers=1,thread_name_prefix='WDLedger')
 def _process_incoming(vk,m,game_message=False):
     peer=int(m['peer_id'])
     try:
+        if int(m.get('from_id') or 0)>0 and str(m.get('text') or '').strip().casefold()=='/мой налог':
+            uid=int(m['from_id'])
+            g=fetch('SELECT * FROM guilds WHERE chat_peer=?',(peer,)) if peer>=2000000000 else current_guild(uid)
+            if not g:return send(vk,peer,'❌ Гильдия не найдена.')
+            try:return send(vk,peer,guild_taxes.account_text(DB,LOCK,int(g['id']),uid))
+            except Exception:
+                LOG.exception('Tax profile failed')
+                return send(vk,peer,'❌ Ошибка чтения налогового профиля. Проверь logs/bot.log.')
         if peer>=2000000000:chat(vk,m)
         else:dm(vk,m)
     except Exception:
