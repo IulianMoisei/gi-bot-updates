@@ -569,8 +569,12 @@ def warehouse_limit_display(cfg):
  # The soul section shows exactly these seven player-requested items.
  allowed_souls={'душа времени','душа змея','душа крови','душа огня',
                 'душа проклятых','душа смерти','душа ярости'}
+ # Always display these seven specifically requested souls even if the
+ # managed-items registry has not been refreshed. Display only: no stock edit.
+ for soul_name in sorted(allowed_souls):
+  items.setdefault(('Души',limit_normalize(soul_name)),('Души',soul_name.title()))
  for cat,name in items.values():
-  normalized_name=limit_normalize(name)
+  normalized_name=limit_normalize(name).lstrip('🍥').strip()
   if (cat=='Души' or normalized_name.startswith('душа ') or
       'осколок души' in normalized_name or normalized_name=='флакон души') and normalized_name not in allowed_souls:
    continue
