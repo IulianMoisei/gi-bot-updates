@@ -1936,12 +1936,14 @@ def chat(vk,m):
       LOG.exception('Guild roster profile update failed guild=%s',g['id'])
      # First profile is stored silently. Never send None as VK message:
      # doing so used to raise TypeError and skip the level-cap reply.
+     profile_lines=[]
      if observed.get('changes'):
-      send(vk,peer,observed['changes'])
+      profile_lines.append(str(observed['changes']).strip())
      if observed.get('progress'):
       name = vname(vk,observed['uid'])
-      send(vk,peer,observed['progress'].replace('{VK_NAME}',
-          f'[id{observed["uid"]}|{name}]'))
+      profile_lines.append(str(observed['progress']).replace('{VK_NAME}',
+          f'[id{observed["uid"]}|{name}]').strip())
+     if profile_lines:send(vk,peer,'\n\n'.join(profile_lines))
    except Exception:
     LOG.exception('WD profile observation/progress failed guild=%s',g['id'])
   # Verified inspection and board results can supply a guild and/or level.
