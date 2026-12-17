@@ -112,7 +112,9 @@ def account_text(db, lock, gid, uid):
 
 def receipt_text(db, lock, gid, uid, kind, amount):
     week=current_week()
-    end=(dt.date.fromisoformat(week)+dt.timedelta(days=6)).isoformat()
+    start_date=dt.date.fromisoformat(week)
+    end_date=start_date+dt.timedelta(days=6)
+    period=start_date.strftime('%Y.%m.%d')+'-'+end_date.strftime('%d' if (start_date.year,start_date.month)==(end_date.year,end_date.month) else '%m.%d' if start_date.year==end_date.year else '%Y.%m.%d')
     with lock:
         level=player_level(db,gid,uid)
         totals=dict(db.execute("SELECT kind,SUM(amount) FROM guild_tax_receipts WHERE guild_id=? AND player_id=? AND week=? GROUP BY kind",(gid,uid,week)).fetchall())
@@ -123,7 +125,7 @@ def receipt_text(db, lock, gid, uid, kind, amount):
                 name=re.sub(r'[\[\]|\r\n]','',str(row[0])).strip() or name
         except Exception:
             pass
-    return (f'💰 Налоговый счёт за неделю с {week}/{end}\n\n'
+    return (f'💰 Налоговый счёт за неделю с {period}\n\n'
             f'🏧[id{uid}|{name}], налоговый счет пополнен на {amount}{"🌕" if kind=="gold" else "🏅"}\n\n'
             f'💀 Уровень: {level or "неизвестен"}\n\n'
             f'Баланс: {int(totals.get("gold",0))}🌕 ⠀{int(totals.get("rep",0))}🏅')
