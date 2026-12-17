@@ -146,7 +146,7 @@ def settings_text(db,lock,gid):
         '/налог шаг 0 (без промежуточного роста), /налог шаг 1 (плавно)\n'
         '/налог золото 100\n/налог лимит золото 50000\n'
         'Для подтверждения: перешли один оригинальный игровой лог '
-        'WellDungeon с подписью /налог VK_ID. Игрок: /налог.')
+        'WellDungeon с подписью /налог VK_ID. Игрок: /налог с игровым логом.')
 
 
 def originals(message):
@@ -357,6 +357,7 @@ def handle(db,lock,gid,actor,message,admin):
     if lower in ('налог','мой налог'):
         if lower=='налог' and originals(message):
             return accept_log(db,lock,gid,actor,message,command,admin)
+        if lower=='налог':return None
         return account_text(db,lock,gid,actor)
     if lower in ('налог настройки','налог помощь'):
         return settings_text(db,lock,gid)
