@@ -564,9 +564,11 @@ def warehouse_limit_display(cfg):
  limited=[];unlimited=[]
  # Hide these soul consumables in the limits menu only.
  # Do not change their registry entries or warehouse enforcement rules.
- hidden_in_limits_view={'флакон души','осколки души'}
+ # Hide all soul resources: Soul Flask, elemental Soul Shards and Soul items.
+ # Only the limits display is filtered; real limits and accounting stay unchanged.
+ soul_item_pattern=re.compile(r'\bдуш(?:а|и|у|е|ой|ою)?\b',re.IGNORECASE)
  for cat,name in items.values():
-  if limit_normalize(name) in hidden_in_limits_view:
+  if soul_item_pattern.search(limit_normalize(name)):
    continue
   amount=effective(cat,name)
   if amount>=0:limited.append((cat,name,amount))
