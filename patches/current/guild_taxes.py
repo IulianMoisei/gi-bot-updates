@@ -6,7 +6,7 @@ import re
 from zoneinfo import ZoneInfo
 
 DEFAULT_BANDS = [[30, 5], [100, 10], [200, 15], [250, 20], [300, 25]]
-GAME_VK_ID = -183040898
+GAME_VK_ID = -182985865
 _READY = set()
 
 
@@ -150,7 +150,7 @@ def settings_text(db,lock,gid):
 
 
 def trusted_sender(message):
-    return int(message.get('_verified_tax_sender') or GAME_VK_ID)
+    return GAME_VK_ID
 
 
 def originals(message):
@@ -269,7 +269,7 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
         kind,number=parsed
         is_bag=kind=='bag'
         key=hashlib.sha256(f'{trusted_sender(message)}|{stamp}|{mid}|{body}'.encode()).hexdigest()
-        legacy_key=hashlib.sha256(f'{GAME_VK_ID}|{stamp}|{mid}|{body}'.encode()).hexdigest()
+        legacy_key=hashlib.sha256(f'{-183040898}|{stamp}|{mid}|{body}'.encode()).hexdigest()
         if db.execute('SELECT 1 FROM guild_tax_receipts WHERE guild_id=? AND source_key IN (?,?)',(gid,key,legacy_key)).fetchone():
             return '♻️ Этот лог уже учтён. Повторного начисления нет.'
         if kind=='counter':
