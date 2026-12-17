@@ -566,9 +566,13 @@ def warehouse_limit_display(cfg):
  # Do not change their registry entries or warehouse enforcement rules.
  # Hide all soul resources: Soul Flask, elemental Soul Shards and Soul items.
  # Only the limits display is filtered; real limits and accounting stay unchanged.
- soul_item_pattern=re.compile(r'\bдуш(?:а|и|у|е|ой|ою)?\b',re.IGNORECASE)
+ # The soul section shows exactly these seven player-requested items.
+ allowed_souls={'душа времени','душа змея','душа крови','душа огня',
+                'душа проклятых','душа смерти','душа ярости'}
  for cat,name in items.values():
-  if soul_item_pattern.search(limit_normalize(name)):
+  normalized_name=limit_normalize(name)
+  if (cat=='Души' or normalized_name.startswith('душа ') or
+      'осколок души' in normalized_name or normalized_name=='флакон души') and normalized_name not in allowed_souls:
    continue
   amount=effective(cat,name)
   if amount>=0:limited.append((cat,name,amount))
