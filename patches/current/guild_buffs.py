@@ -229,6 +229,7 @@ def observe_verified_profile(db, lock, gid, uid, message):
  races,voices=_profile_text_races_and_voices(message)
  level_match=re.search(r'(?:уровень\s*[:：—-]?\s*|💀\s*)(\d{1,5})\b',str(message),re.I)
  level=int(level_match.group(1)) if level_match else None
+ if not re.search(r'\bкласс\s*[:：—-]',str(message),re.I):races=()
  if not races and voices is None and not level:return False
  with lock:
   db.execute("""CREATE TABLE IF NOT EXISTS guild_buff_verified_profiles (
@@ -396,10 +397,9 @@ def _effective_races(api_races, stored_races, stored_at, now=None):
  """
  saved=tuple(dict.fromkeys(r for r in (stored_races or ()) if r in RACE_NAMES))
  api=tuple(dict.fromkeys(r for r in (api_races or ()) if r in RACE_NAMES))
- if len(saved)==2:return saved
- if len(api)==2:return api
- if saved:return saved
- return api
+ # GetCharacterInfo may expose an active racial blessing as a race.
+ # Only an authenticated game profile establishes permanent races.
+ return saved
 
 
 def _race_workers_available(workers,code,verified_races=None,temporary_races=None,verified_times=None):
@@ -414,9 +414,8 @@ def _race_workers_available(workers,code,verified_races=None,temporary_races=Non
  verified_times=verified_times or {}
  matched=set();unknown=0
  for row in workers:
-  api_races=_token_race(str(row['token']))
   stored=tuple(verified_races.get(int(row['uid']),()))
-  actual=_effective_races(api_races,stored,verified_times.get(int(row['uid']),0))
+  actual=_effective_races((),stored,verified_times.get(int(row['uid']),0))
   if expected in actual or expected==temporary_races.get(int(row['uid'])):matched.add(int(row['uid']))
   elif not actual:unknown+=1
  return matched,unknown
@@ -1229,9 +1228,7 @@ def _refresh_my_races(db,lock,gid,uid,send):
  _,voices,_,race,level=_worker_display_info(row['token'],str(row['role']),force=True)
  saved,_,stamp=_profile_snapshot(db,gid,uid)
  current=_effective_races(_parse_race_names(race),saved,stamp)
- if not current:send('❌ API не вернул расы. Вызови игровой профиль и повтори команду.'+(f' Уровень: {level}💀.' if level else ''));return True
- if len(_parse_race_names(race))==2 and len(saved)!=2:
-  observe_verified_profile(db,lock,gid,uid,'Расы: '+' / '.join(current))
+ if not current:send('⚠️ Постоянные расы не подтверждены. Вызови «Мой профиль» в ГИ-чате и повтори команду.'+(f' Уровень: {level}💀.' if level else ''));return True
  send(('✅ Расы обновлены: ' if len(current)==2 else '⚠️ Определена только одна раса. Вызови «Мой профиль» в ГИ-чате. Текущие данные: ')+' / '.join(current))
  return True
 
