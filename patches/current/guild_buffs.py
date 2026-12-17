@@ -140,7 +140,7 @@ def _character_races(info):
   # e.g. "заклейбю до смерти (26), гоблин+гном". Only examine that
   # explicitly labelled field; a narrative/active buff is not a race.
   for class_key in ('class_name','classname','class_title','class_display','class_text',
-                    'profession','class_description','класс'):
+                    'profession','class_description','класс','class'):
    class_value=lowered.get(class_key)
    if isinstance(class_value,str):
     m=re.search(r',\s*([^,;\n]+)\s*$',class_value)
@@ -170,7 +170,7 @@ def _character_races(info):
               'properties','additional','parameters','game','personage') or is_race_label(key):
     queue.append(val)
  if not candidates:return ()
- candidates.sort(key=lambda t:(t[0],-len(t[1])))
+ candidates.sort(key=lambda t:(-len(t[1]),t[0]))
  return candidates[0][1]
 
 
@@ -224,12 +224,17 @@ def observe_verified_profile(db, lock, gid, uid, message):
  by guild_player_profiles.observe().
  """
  races,voices=_profile_text_races_and_voices(message)
- if not races and voices is None:return False
+ level_match=re.search(r'(?:уровень\s*[:：—-]?\s*|💀\s*)(\d{1,5})\b',str(message),re.I)
+ level=int(level_match.group(1)) if level_match else None
+ if not races and voices is None and not level:return False
  with lock:
   db.execute("""CREATE TABLE IF NOT EXISTS guild_buff_verified_profiles (
     guild_id INTEGER NOT NULL, uid INTEGER NOT NULL,
     races_json TEXT NOT NULL DEFAULT '[]', voices INTEGER,
     updated INTEGER NOT NULL, PRIMARY KEY(guild_id,uid))""")
+  if level:
+   db.execute('CREATE TABLE IF NOT EXISTS guild_buff_verified_levels (guild_id INTEGER, uid INTEGER, level INTEGER, PRIMARY KEY(guild_id,uid))')
+   db.execute('INSERT INTO guild_buff_verified_levels VALUES(?,?,?) ON CONFLICT(guild_id,uid) DO UPDATE SET level=excluded.level',(int(gid),int(uid),level))
   # A partial new profile shouldn't erase previously verified races/voices.
   existing=db.execute('SELECT races_json,voices FROM guild_buff_verified_profiles WHERE guild_id=? AND uid=?',
                       (int(gid),int(uid))).fetchone()
@@ -1038,12 +1043,39 @@ def _job_log_lines(db,gid,limit=8):
 
 
 def _character_level(info):
- for obj in (info, *(info.get(k) for k in ('character','player','profile','data','result') if isinstance(info.get(k),dict))):
-  for key in ('level','character_level','player_level','lvl'):
-   try:
-    value=int(obj.get(key,0))
-    if value>0:return value
-   except (ValueError,TypeError):pass
+ """Read explicitly labelled character levels, never party or item levels."""
+ keys={'level','characterlevel','playerlevel','lvl','уровень','ур','charlevel'}
+ skip=('party','partner','target','enemy','pet','item','inventory','guild','effect','buff','skill','напарник','питомец','предмет')
+ def norm(v):return re.sub(r'[\s_-]+','',str(v).casefold())
+ def number(v):
+  if isinstance(v,bool):return None
+  if isinstance(v,dict):
+   for k in ('value','current','number','text'):
+    if k in v:
+     n=number(v[k])
+     if n:return n
+   return None
+  m=re.fullmatch(r'\s*(?:💀\s*)?(\d{1,5})\s*(?:💀|ур\.?)?\s*',str(v))
+  return int(m.group(1)) if m and int(m.group(1))>0 else None
+ queue=[info]
+ for _ in range(500):
+  if not queue:break
+  obj=queue.pop(0)
+  if isinstance(obj,dict):
+   for k,v in obj.items():
+    if norm(k) in keys:
+     n=number(v)
+     if n:return n
+   if any(norm(obj.get(k,'')) in keys for k in ('name','title','label','key','field')):
+    for k in ('value','text','content'):
+     n=number(obj.get(k))
+     if n:return n
+   queue.extend(v for k,v in obj.items() if isinstance(v,(dict,list)) and not any(x in str(k).casefold() for x in skip))
+  elif isinstance(obj,list):
+   if len(obj)>=2 and norm(obj[0]) in keys:
+    n=number(obj[1])
+    if n:return n
+   queue.extend(v for v in obj if isinstance(v,(dict,list)))
  return None
 
 
@@ -1066,7 +1098,7 @@ def _worker_display_info(token,role,force=False):
   if role=='apo' and not race:
    LOG.warning('WD RACE UNKNOWN; GetCharacterInfo field paths only: %s',_race_schema_hints(info))
   result=(_class_display(info,role),_voices(info),_cooldown_display(info),race,_character_level(info))
-  if role=='apo':
+  if race:
    import hashlib
    race_key=hashlib.sha256(token.encode('utf-8')).hexdigest()
    races=_character_races(info)
@@ -1164,6 +1196,11 @@ def _workers_list(vk, rows, latest=None, cooldowns=None, voice_blocks=None, prof
    if not active:detail+=' | 🚫Не на смене'
    group='Апостол'
   elif role in ('pal','cross','light'):
+   if level is None and profile_db is not None:
+    try:
+     saved_level=profile_db.execute('SELECT level FROM guild_buff_verified_levels WHERE guild_id=? AND uid=?',(profile_gid,uid)).fetchone()
+     if saved_level:level=int(saved_level[0])
+    except Exception:pass
    short=title.replace('Воплощение света','Воплощение')
    detail=f'👤{short} {name_link} ({level if level is not None else "?"}💀): {voice_text} 🗳 | {status}'
    group='Паладин'
@@ -1181,12 +1218,12 @@ def _workers_list(vk, rows, latest=None, cooldowns=None, voice_blocks=None, prof
 def _refresh_my_races(db,lock,gid,uid,send):
  with lock:
   row=db.execute('SELECT token,role FROM guild_buff_workers WHERE guild_id=? AND uid=?',(gid,uid)).fetchone()
- if not row or not row['token'] or row['role']!='apo':
-  send('⛔ Команда доступна подключённым апостолам.');return True
- _,voices,_,race,_=_worker_display_info(row['token'],'apo',force=True)
+ if not row or not row['token']:
+  send('⛔ Команда доступна всем подключённым исполнителям.');return True
+ _,voices,_,race,level=_worker_display_info(row['token'],str(row['role']),force=True)
  saved,_,stamp=_profile_snapshot(db,gid,uid)
  current=_effective_races(_parse_race_names(race),saved,stamp)
- if not current:send('❌ Расы не определены. Вызови игровой профиль и повтори команду.');return True
+ if not current:send('❌ API не вернул расы. Вызови игровой профиль и повтори команду.'+(f' Уровень: {level}💀.' if level else ''));return True
  if len(_parse_race_names(race))==2:
   observe_verified_profile(db,lock,gid,uid,'Расы: '+' / '.join(current))
  send(('✅ Расы обновлены: ' if len(_parse_race_names(race))==2 else 'ℹ️ Сохранённые расы: ')+' / '.join(current))
