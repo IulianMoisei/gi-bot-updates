@@ -240,6 +240,42 @@ def accept_log(db,lock,gid,actor,message,command):
             kind='rep'
         else:
             amount=number
+        # Reclassify the exact previously credited wallet transaction.
+        if kind=='gold':
+            node=(list(message.get('fwd_messages') or [])+[message.get('reply_message') or {}])
+            keys=set()
+            for n in node:
+                if n.get('text')!=body or int(n.get('from_id') or 0)!=GAME_VK_ID:
+                    continue
+                peer=int(n.get('peer_id') or message.get('peer_id') or 0)
+                cmid=int(n.get('conversation_message_id') or n.get('id') or 0)
+                if peer>=2000000000 and cmid:
+                    keys.add(f'vk:{peer}:{cmid}')
+            if len(keys)!=1:
+                return '❌ Не найден исходный банковский лог. Налог не начислен.'
+            src=keys.pop()
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                op=db.execute("SELECT actor_vk_id,currency_slot,amount,status,game_amount,game_currency FROM guild_currency_ops WHERE guild_id=? AND source_key=? AND kind='treasury'",(gid,src)).fetchone()
+                if not op or op[3]!='completed' or int(op[4])!=amount or op[5]!='золото' or int(op[0])!=target:
+                    db.rollback()
+                    return '❌ Не найдена соответствующая банковская операция или она уже переведена в налог.'
+                fields={0:'balance_shards',1:'balance1',2:'balance2',3:'balance3'}
+                field=fields[int(op[1])]
+                reward=float(op[2])
+                if reward<=0:
+                    db.rollback()
+                    return '❌ Некорректная сумма банковской операции.'
+                db.execute(f'UPDATE members SET {field}=ROUND({field}-?,2) WHERE guild_id=? AND vk_id=?',(reward,gid,target))
+                db.execute("UPDATE guild_currency_ops SET status='tax_reclassified' WHERE guild_id=? AND source_key=?",(gid,src))
+                db.execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',(gid,actor,'tax_wallet_reclassification',f'{src}; player={target}; slot={op[1]}; debit={reward}; gold={amount}'))
+                db.execute('INSERT INTO guild_tax_receipts VALUES(?,?,?,?,?,?,?,?)',(gid,key,target,current_week(),kind,amount,actor,dt.datetime.now(dt.timezone.utc).isoformat()))
+                db.execute('UPDATE members SET tax_gold=tax_gold+? WHERE guild_id=? AND vk_id=?',(amount,gid,target))
+                db.commit()
+            except Exception:
+                db.rollback()
+                return '❌ Не удалось перевести баланс в налог. Изменения отменены.'
+            return f'✅ Налог [id{target}|игрок]: +{amount} 🌕\n💳 Списано с обычного баланса: {reward:.2f}\n'+account_text(db,lock,gid,target)
         db.execute('INSERT INTO guild_tax_receipts VALUES(?,?,?,?,?,?,?,?)',
                    (gid,key,target,current_week(),kind,amount,actor,
                     dt.datetime.now(dt.timezone.utc).isoformat()))
