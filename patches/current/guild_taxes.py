@@ -110,6 +110,25 @@ def account_text(db, lock, gid, uid):
         'Это учёт налогов, а не перевод валюты из банка ГИ.')
 
 
+def receipt_text(db, lock, gid, uid, kind, amount):
+    week=current_week()
+    end=(dt.date.fromisoformat(week)+dt.timedelta(days=6)).isoformat()
+    with lock:
+        level=player_level(db,gid,uid)
+        totals=dict(db.execute("SELECT kind,SUM(amount) FROM guild_tax_receipts WHERE guild_id=? AND player_id=? AND week=? GROUP BY kind",(gid,uid,week)).fetchall())
+        name='Игрок'
+        try:
+            row=db.execute("SELECT nickname FROM observed_guild_players WHERE chat_guild_id=? AND vk_id=? AND nickname IS NOT NULL ORDER BY updated_at DESC LIMIT 1",(gid,uid)).fetchone()
+            if row and row[0]:
+                name=re.sub(r'[\[\]|\r\n]','',str(row[0])).strip() or name
+        except Exception:
+            pass
+    return (f'💰 Налоговый счёт за неделю с {week} {end}\n'
+            f'🏧[id{uid}|{name}], налоговый счет пополнен на {amount}{"🌕" if kind=="gold" else "🏅"}\n'
+            f'💀 Уровень: {level or "неизвестен"}\n'
+            f'Баланс: {int(totals.get("gold",0))}🌕 ⠀{int(totals.get("rep",0))}🏅')
+
+
 def settings_text(db,lock,gid):
     ensure_schema(db,lock)
     with lock:
@@ -312,7 +331,7 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
             except Exception:
                 db.rollback()
                 return '❌ Не удалось перевести баланс в налог. Изменения отменены.'
-            return f'✅ Налог [id{target}|игрок]: +{amount} {"🏅" if is_bag else "🌕"}\n💳 Списано с обычного баланса: {reward:.2f}\n'+account_text(db,lock,gid,target)
+            return receipt_text(db,lock,gid,target,kind,amount)
         db.execute('INSERT INTO guild_tax_receipts VALUES(?,?,?,?,?,?,?,?)',
                    (gid,key,target,current_week(),kind,amount,actor,
                     dt.datetime.now(dt.timezone.utc).isoformat()))
@@ -321,7 +340,7 @@ def accept_log(db,lock,gid,actor,message,command,admin=False):
         db.execute(f'UPDATE members SET {col}={col}+? WHERE guild_id=? AND vk_id=?',
                    (amount,gid,target))
         db.commit()
-    return f'✅ Налог [id{target}|игрок]: +{amount} {"🪙" if kind=="gold" else "🏅"}\n'+account_text(db,lock,gid,target)
+    return receipt_text(db,lock,gid,target,kind,amount)
 
 
 def handle(db,lock,gid,actor,message,admin):
