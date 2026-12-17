@@ -34,6 +34,10 @@ import guild_capital
 import guild_auction_adjustments as auction_changes
 import guild_market_controls
 import guild_buffs
+import guild_receipt_fix
+# Safe, idempotent resolver improvements for authenticated WD item transfers.
+# The wallet ledger and its deduplication guarantees remain unchanged.
+guild_receipt_fix.install()
 
 ROOT = Path(__file__).parent
 load_dotenv(ROOT / '.env')
