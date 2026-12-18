@@ -24,6 +24,8 @@ import guild_wd_chat_monitor
 import guild_warehouse_orders
 import guild_book_preorders
 import guild_trade_queue
+import guild_virtual_book_reserve
+guild_virtual_book_reserve.install()
 import guild_trade_shop
 import guild_trade_admin
 import guild_trade_deposits
