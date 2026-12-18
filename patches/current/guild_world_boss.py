@@ -16,18 +16,25 @@ CHAT_START = 2000000000
 _DISPATCH_LOCK = threading.RLock()
 
 _NUMBER = r"\d+(?:[., \u00a0\u202f]\d{3})*"
+# Different game classes/clients use either "повреждений / здоровье" or
+# "урона / HP босса". Match the full attack + damage + cumulative + HP
+# structure in both forms, without depending on the name, skill or effect.
+# A VK mention can itself contain a comma in the player's display name.
+_PLAYER = r"(?P<name>\[id\d+\|[^\]\r\n]{1,140}\]|[^\r\n]{1,160}?)"
+_DAMAGE_WORD = r"(?:урон(?:а)?|повреждени(?:е|я|й))"
+_HEALTH_LABEL = r"(?:здоровье(?:\s+босса)?|(?:[HН][PР]|ХП)\s+босса)"
 _HIT = re.compile(
-    r"^🗡\ufe0f?\s*(?P<name>[^,\n]{1,160}),\s*применив\s+.+?,?\s*"
-    r"Вы\s+нанесли\s+(?P<damage>" + _NUMBER + r")\s+повреждений!\s*"
+    r"^🗡\ufe0f?\s*" + _PLAYER + r",\s*применив\s+.+?,?\s*"
+    r"Вы\s+нанесли\s+(?P<damage>" + _NUMBER + r")\s+" + _DAMAGE_WORD + r"!\s*"
     r"\(за\s+бой:\s*" + _NUMBER + r"\)\s*"
-    r"💔\ufe0f?\s*Текущее\s+здоровье:\s*(?P<hp>" + _NUMBER + r")\s*/\s*"
+    r"💔\ufe0f?\s*Текущее\s+" + _HEALTH_LABEL + r":\s*(?P<hp>" + _NUMBER + r")\s*/\s*"
     r"(?P<maxhp>" + _NUMBER + r")\s*$",
     re.IGNORECASE | re.DOTALL,
 )
 # Require the full game miss message and the explicit ten-minute cooldown,
 # not unrelated combat misses or text copied by a player.
 _MISS = re.compile(
-    r"^❌\ufe0f?\s*(?P<name>[^,\n]{1,160}),\s*Вы\s+ударили\s+мимо!\s*"
+    r"^❌\ufe0f?\s*" + _PLAYER + r",\s*Вы\s+ударили\s+мимо!\s*"
     r"Попробуйте\s+ещ[её]\s+раз\s+чуть\s+позже\s*"
     r"\(через\s+10\s+минут\)\.?$",
     re.IGNORECASE,

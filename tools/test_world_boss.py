@@ -16,6 +16,10 @@ BODY = "🗡Юлиан, применив Рассечение (306% эфф.), В
 MARKUP = BODY.replace("Юлиан", "[id621499736|Юлиан]")
 MISS = "❌Юлиан, Вы ударили мимо!\nПопробуйте еще раз чуть позже\n(через 10 минут)."
 MISS_MARKUP = MISS.replace("Юлиан", "[id621499736|Юлиан]")
+# Synthetic player ID for the screenshot test; no dependency on a real ID.
+ANTON_UID = 12345678
+ANTON = "🗡Антон, применив Грязный удар (203% эфф.), Вы нанесли 1079 урона! (за бой: 1079)\n💔Текущее HP босса: 26138588/31200000"
+ANTON_MARKUP = ANTON.replace("Антон", f"[id{ANTON_UID}|Антон]")
 VARIANT = "🗡️ [id9|Игрок], применив Нечистая ярость (99,5% эфф.), Вы нанесли 12 345 повреждений! (за бой: 15 000)\n💔 Текущее здоровье: 1 200/5 000"
 
 def msg(body=MARKUP, stamp=NOW, uid=UID, peer=PEER, source=wb.GAME_VK_ID):
@@ -238,6 +242,62 @@ class WorldBossTests(unittest.TestCase):
         self.vk.messages.send.assert_called_once()
         self.dispatch(NOW+3600)
         self.assertEqual(self.vk.messages.send.call_count, 2)
+
+    def test_exact_anton_screenshot(self):
+        self.assertEqual(wb.parse_attempt(ANTON), (None, "Антон", 3600))
+        # Screenshot: original attack 07:38, forward 07:50 (12 minutes later).
+        self.assertTrue(self.accept(msg(ANTON, stamp=NOW-720, uid=ANTON_UID)))
+        self.assertIn("48 мин.", self.replies[0])
+        self.assertIn(f"[id{ANTON_UID}|Антон]", self.replies[0])
+        self.assertEqual(self.state(ANTON_UID), (PEER, NOW-720, NOW+2880, 0))
+        self.dispatch(NOW+2879)
+        self.vk.messages.send.assert_not_called()
+        self.dispatch(NOW+2880)
+        self.vk.messages.send.assert_called_once()
+        self.assertIn(f"[id{ANTON_UID}|Антон]", self.vk.messages.send.call_args.kwargs["message"])
+
+    def test_all_known_wording_variations(self):
+        for damage in ("урона", "урон", "повреждений", "повреждение", "повреждения"):
+            for health in ("здоровье", "здоровье босса", "HP босса", "НР босса", "ХП босса"):
+                with self.subTest(damage=damage, health=health):
+                    log = ANTON_MARKUP.replace("урона", damage).replace("HP босса", health)
+                    self.assertEqual(wb.parse_attempt(log), (ANTON_UID, "Антон", 3600))
+
+    def test_anton_and_iulian_have_independent_timers(self):
+        self.accept(msg())
+        self.accept(msg(ANTON_MARKUP, uid=ANTON_UID, peer=ANTON_UID))
+        self.assertEqual(self.state()[2], NOW+3600)
+        self.assertEqual(self.state(ANTON_UID), (ANTON_UID, NOW, NOW+3600, 0))
+        self.dispatch(NOW+3600)
+        messages = [c.kwargs for c in self.vk.messages.send.call_args_list]
+        self.assertEqual(len(messages), 2)
+        self.assertTrue(any(f"[id{UID}|Юлиан]" in m["message"] and m["peer_id"] == PEER for m in messages))
+        self.assertTrue(any(f"[id{ANTON_UID}|Антон]" in m["message"] and m["peer_id"] == ANTON_UID for m in messages))
+
+    def test_name_and_skill_do_not_limit_detection(self):
+        log = ANTON_MARKUP.replace("Антон]", "Антон, Волк 🐺]").replace(
+            "Грязный удар (203% эфф.)", "Неизвестный навык, часть II (101,25% эфф.)"
+        )
+        self.assertEqual(wb.parse_attempt(log), (ANTON_UID, "Антон, Волк 🐺", 3600))
+        self.assertEqual(wb.parse_attempt(MISS_MARKUP.replace("Юлиан]", "Юлиан, Волк]")),
+                         (UID, "Юлиан, Волк", 600))
+
+    def test_anton_markup_wrong_sender_and_source(self):
+        self.assertFalse(self.accept(msg(ANTON_MARKUP, uid=ANTON_UID, source=-1)))
+        self.assertTrue(self.accept(msg(ANTON_MARKUP, uid=UID)))
+        self.assertIn("свой лог", self.replies[-1])
+        self.assertIsNone(self.state())
+        self.assertIsNone(self.state(ANTON_UID))
+
+    def test_new_variant_still_requires_full_success_structure(self):
+        for log in (ANTON.replace("1079 урона", "0 урона"),
+                    ANTON.replace(" (за бой: 1079)", ""),
+                    ANTON.replace("26138588/31200000", "31200001/31200000"),
+                    ANTON.split("\n")[0]):
+            with self.subTest(log=log):
+                self.assertIsNone(wb.parse_attempt(log))
+                self.assertFalse(self.accept(msg(log, uid=ANTON_UID)))
+        self.assertIsNone(self.state(ANTON_UID))
 
 if __name__ == "__main__":
     unittest.main()
