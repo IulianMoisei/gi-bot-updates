@@ -19,6 +19,7 @@ import guild_limit_autoreturn
 import guild_player_profiles
 import guild_roster_stats
 import guild_taxes
+import guild_world_boss
 import guild_courier_transfers
 import guild_wd_chat_monitor
 import guild_warehouse_orders
@@ -128,6 +129,7 @@ with LOCK:
  auction_changes.merge_legacy_report_baselines(DB)
  guild_market_controls.ensure_schema(DB)
  guild_buffs.schema(DB,LOCK)
+ guild_world_boss.ensure_schema(DB,LOCK)
  DB.commit()
 
 def fetch(query,params=()):
@@ -3128,6 +3130,15 @@ GAME_LEDGER_LANE=ThreadPoolExecutor(max_workers=1,thread_name_prefix='WDLedger')
 def _process_incoming(vk,m,game_message=False):
     peer=int(m['peer_id'])
     try:
+        # Personal world-boss timers are independent of guild banking, tax and game actions.
+        caption=str(m.get('text') or '').strip().casefold()
+        if int(m.get('from_id') or 0)>0 and m.get('fwd_messages') and not (caption.startswith('/') or caption=='налог' or caption.startswith('налог ')):
+            if peer<2000000000 or fetch('SELECT id FROM guilds WHERE chat_peer=?',(peer,)):
+                try:
+                    if guild_world_boss.handle_forward(DB,LOCK,m,lambda text:send(vk,peer,text,enable_mentions=True)):
+                        return
+                except Exception:
+                    LOG.exception('World boss forward processing failed peer=%s',peer)
         if int(m.get('from_id') or 0)>0 and str(m.get('text') or '').strip().casefold()=='/мой налог':
             uid=int(m['from_id'])
             g=fetch('SELECT * FROM guilds WHERE chat_peer=?',(peer,)) if peer>=2000000000 else current_guild(uid)
@@ -3172,12 +3183,16 @@ def main():
  preorder_thread_started=False
  trade_thread_started=False
  wd_chat_monitor_started=False
+ world_boss_thread_started=False
  while True:
   try:
    # The Long Poll server and key must be retrieved again after an outage.
    session=vk_api.VkApi(token=TOKEN)
    vk=session.get_api()
    lp=VkBotLongPoll(session,GROUP,wait=25)
+   if not world_boss_thread_started:
+    threading.Thread(target=guild_world_boss.monitor_loop,args=(vk,DB,LOCK),daemon=True,name='WorldBossTimers').start()
+    world_boss_thread_started=True
    if not wd_thread_started and WD_NOTIFICATIONS:
     if not WD_TOKEN:LOG.warning('WD_TOKEN missing: WD API may reject request')
     threading.Thread(target=wd_notice_loop,args=(vk,),daemon=True,name='WellDungeonSystemMessages').start()

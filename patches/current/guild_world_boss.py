@@ -1,0 +1,221 @@
+"""Personal, persistent 60-minute world-boss cooldowns from genuine VK forwards."""
+import logging
+import re
+import secrets
+import threading
+import time
+
+LOG = logging.getLogger(__name__)
+# Same official WellDungeon community as the verified guild tax receipts.
+GAME_VK_ID = -182985865
+COOLDOWN_SECONDS = 60 * 60
+CHAT_START = 2000000000
+# Serialize timer replacement and notification dispatch, without holding the
+# shared database lock across any VK requests.
+_DISPATCH_LOCK = threading.RLock()
+
+_NUMBER = r"\d+(?:[., \u00a0\u202f]\d{3})*"
+_HIT = re.compile(
+    r"^🗡\ufe0f?\s*(?P<name>[^,\n]{1,160}),\s*применив\s+.+?,?\s*"
+    r"Вы\s+нанесли\s+(?P<damage>" + _NUMBER + r")\s+повреждений!\s*"
+    r"\(за\s+бой:\s*" + _NUMBER + r"\)\s*"
+    r"💔\ufe0f?\s*Текущее\s+здоровье:\s*(?P<hp>" + _NUMBER + r")\s*/\s*"
+    r"(?P<maxhp>" + _NUMBER + r")\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_MENTION = re.compile(r"\[id(\d+)\|([^\]]+)\]", re.IGNORECASE)
+
+
+def _integer(value):
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _number(value):
+    return int(re.sub(r"[^0-9]", "", value))
+
+
+def parse_hit(text):
+    """Match the stable success-log structure, not any specific skill or damage."""
+    match = _HIT.fullmatch(str(text or "").strip())
+    if not match:
+        return None
+    try:
+        damage = _number(match["damage"])
+        hp = _number(match["hp"])
+        maxhp = _number(match["maxhp"])
+    except ValueError:
+        return None
+    if damage <= 0 or maxhp <= 0 or hp > maxhp:
+        return None
+    name = match["name"].strip()
+    mention = _MENTION.fullmatch(name)
+    owner = int(mention[1]) if mention else None
+    label = mention[2] if mention else name
+    # Prevent any additional VK mentions or formatting in the display label.
+    label = re.sub(r"[\[\]|\r\n]", "", label).strip()[:80] or "Игрок"
+    return owner, label
+
+
+def ensure_schema(db, lock):
+    with lock:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS guild_world_boss_timers (
+                vk_id INTEGER PRIMARY KEY,
+                peer_id INTEGER NOT NULL,
+                player_name TEXT NOT NULL,
+                hit_at INTEGER NOT NULL,
+                due_at INTEGER NOT NULL,
+                random_id INTEGER NOT NULL,
+                sent INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS guild_world_boss_due
+            ON guild_world_boss_timers(sent, due_at, retry_at)
+        """)
+        db.commit()
+
+
+def _tag(uid, name):
+    return f"[id{uid}|{name}]"
+
+
+def _remaining_text(seconds):
+    seconds = max(0, int(seconds))
+    minutes, seconds = divmod(seconds, 60)
+    if seconds:
+        return f"{minutes} мин. {seconds} сек." if minutes else f"{seconds} сек."
+    return f"{minutes} мин."
+
+
+def handle_forward(db, lock, message, reply, *, now=None):
+    """Return True only for a recognized official forwarded attack log.
+
+    Accept original immediate forwards only; no pasted text, replies, or
+    nested player wrappers. A tagged original must belong to the forwarder.
+    Timer identity is the VK player, shared between group chat and DM.
+    """
+    uid = _integer(message.get("from_id"))
+    peer = _integer(message.get("peer_id"))
+    if uid <= 0 or peer <= 0 or (peer < CHAT_START and peer != uid):
+        return False
+    forwards = message.get("fwd_messages")
+    if not isinstance(forwards, list) or not forwards:
+        return False
+    now = int(time.time()) if now is None else int(now)
+    matches = []
+    bad_owner = False
+    bad_time = False
+    for node in forwards[:100]:
+        if not isinstance(node, dict) or _integer(node.get("from_id")) != GAME_VK_ID:
+            continue
+        hit = parse_hit(node.get("text"))
+        if hit is None:
+            continue
+        owner, label = hit
+        if owner is not None and owner != uid:
+            bad_owner = True
+            continue
+        stamp = _integer(node.get("date"))
+        if stamp <= 0 or stamp > now + 60:
+            bad_time = True
+            continue
+        matches.append((stamp, label))
+    if not matches:
+        if bad_owner:
+            reply("❌ Перешли свой лог успешного удара по мировому боссу.")
+            return True
+        if bad_time:
+            reply("❌ Не удалось определить время удара. Перешли оригинальный лог из игры.")
+            return True
+        return False
+
+    stamp, label = max(matches, key=lambda hit: hit[0])
+    due = stamp + COOLDOWN_SECONDS
+    with _DISPATCH_LOCK, lock:
+        previous = db.execute(
+            "SELECT hit_at FROM guild_world_boss_timers WHERE vk_id=?", (uid,)
+        ).fetchone()
+        # A second forward to another peer, or a stale original, must never
+        # restart / move the active timer or resend its completion alert.
+        if previous is not None and stamp <= int(previous[0]):
+            return True
+        db.execute("""
+            INSERT INTO guild_world_boss_timers
+              (vk_id, peer_id, player_name, hit_at, due_at, random_id, sent, retry_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+            ON CONFLICT(vk_id) DO UPDATE SET
+              peer_id=excluded.peer_id, player_name=excluded.player_name,
+              hit_at=excluded.hit_at, due_at=excluded.due_at,
+              random_id=excluded.random_id, sent=0, retry_at=0
+        """, (uid, peer, label, stamp, due, secrets.randbelow(2147483646) + 1))
+        db.commit()
+
+    remaining = max(0, min(COOLDOWN_SECONDS, due - now))
+    if remaining:
+        reply("⏱ Таймер мирового босса запущен\n"
+              f"👤 {_tag(uid, label)}\n"
+              f"⚔️ До следующего удара: {_remaining_text(remaining)}")
+    # Already expired: the worker emits the same completion alert immediately.
+    return True
+
+
+def send_due(vk, db, lock, *, now=None):
+    """Send due notices, retrying failures with the same VK random_id."""
+    now = int(time.time()) if now is None else int(now)
+    with lock:
+        due_ids = db.execute("""
+            SELECT vk_id FROM guild_world_boss_timers
+            WHERE sent=0 AND due_at<=? AND retry_at<=?
+            ORDER BY due_at LIMIT 100
+        """, (now, now)).fetchall()
+    for (uid,) in due_ids:
+        with _DISPATCH_LOCK:
+            with lock:
+                row = db.execute("""
+                    SELECT peer_id, player_name, hit_at, random_id
+                    FROM guild_world_boss_timers
+                    WHERE vk_id=? AND sent=0 AND due_at<=? AND retry_at<=?
+                """, (uid, now, now)).fetchone()
+            if row is None:
+                continue
+            peer, name, stamp, random_id = row
+            message = f"⚔️ Пора бить мирового босса!\n👤 {_tag(uid, name)}"
+            # Persist the next retry time before attempting the send; on
+            # process restart VK's same random_id also protects against replay.
+            with lock:
+                db.execute("""
+                    UPDATE guild_world_boss_timers SET retry_at=?
+                    WHERE vk_id=? AND hit_at=?
+                """, (now + 30, uid, stamp))
+                db.commit()
+            try:
+                result = vk.messages.send(
+                    peer_id=peer, message=message, random_id=random_id,
+                    disable_mentions=0,
+                )
+                if result is None or result is False:
+                    raise RuntimeError("no VK send confirmation")
+            except Exception:
+                LOG.warning("World boss reminder failed uid=%s; retrying", uid, exc_info=True)
+                continue
+            with lock:
+                db.execute("""
+                    UPDATE guild_world_boss_timers SET sent=1
+                    WHERE vk_id=? AND hit_at=?
+                """, (uid, stamp))
+                db.commit()
+
+
+def monitor_loop(vk, db, lock):
+    """One local DB polling worker; no calls to the game API."""
+    while True:
+        try:
+            send_due(vk, db, lock)
+        except Exception:
+            LOG.exception("World boss reminder worker failed")
+        time.sleep(2)
