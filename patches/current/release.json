@@ -1,8 +1,9 @@
 {
-  "version": "2026.12.17.33",
+  "version": "2026.12.18.1",
   "files": [
     "guild_taxes.py",
     "guild_buffs.py",
-    "bot.py"
+    "bot.py",
+    "guild_virtual_book_reserve.py"
   ]
 }
