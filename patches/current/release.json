@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.18.2",
+  "version": "2026.12.18.3",
   "files": [
     "guild_taxes.py",
     "guild_buffs.py",

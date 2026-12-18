@@ -14,6 +14,8 @@ UID = 621499736
 PEER = 2000000123
 BODY = "🗡Юлиан, применив Рассечение (306% эфф.), Вы нанесли 7186 повреждений! (за бой: 7186)\n💔Текущее здоровье: 26593338/31200000"
 MARKUP = BODY.replace("Юлиан", "[id621499736|Юлиан]")
+MISS = "❌Юлиан, Вы ударили мимо!\nПопробуйте еще раз чуть позже\n(через 10 минут)."
+MISS_MARKUP = MISS.replace("Юлиан", "[id621499736|Юлиан]")
 VARIANT = "🗡️ [id9|Игрок], применив Нечистая ярость (99,5% эфф.), Вы нанесли 12 345 повреждений! (за бой: 15 000)\n💔 Текущее здоровье: 1 200/5 000"
 
 def msg(body=MARKUP, stamp=NOW, uid=UID, peer=PEER, source=wb.GAME_VK_ID):
@@ -141,6 +143,101 @@ class WorldBossTests(unittest.TestCase):
         self.assertFalse(self.replies)
         self.dispatch(NOW)
         self.vk.messages.send.assert_called_once()
+
+    def test_exact_miss_log_10_minutes(self):
+        self.assertEqual(wb.parse_attempt(MISS), (None, "Юлиан", 600))
+        self.assertTrue(self.accept(msg(MISS)))
+        self.assertIn("Промах!", self.replies[0])
+        self.assertIn("10 мин.", self.replies[0])
+        self.assertEqual(self.state(), (PEER, NOW, NOW + 600, 0))
+        self.dispatch(NOW+599)
+        self.vk.messages.send.assert_not_called()
+        self.dispatch(NOW+600)
+        self.dispatch(NOW+601)
+        self.vk.messages.send.assert_called_once()
+        self.assertIn("Пора бить мирового босса", self.vk.messages.send.call_args.kwargs["message"])
+
+    def test_miss_markup_yo_and_whitespace(self):
+        text = MISS_MARKUP.replace("еще", "ещё").replace("❌", "❌️ ").replace("\n", " ")
+        self.assertEqual(wb.parse_attempt(text), (UID, "Юлиан", 600))
+        self.assertTrue(self.accept(msg(text, peer=UID)))
+        self.assertEqual(self.state(), (UID, NOW, NOW+600, 0))
+
+    def test_miss_countdown_from_original_time(self):
+        self.accept(msg(MISS_MARKUP, stamp=NOW-180))
+        self.assertIn("7 мин.", self.replies[0])
+        self.assertEqual(self.state()[2], NOW+420)
+
+    def test_miss_duplicate_cross_channel(self):
+        self.accept(msg(MISS_MARKUP))
+        self.accept(msg(MISS_MARKUP, peer=UID), NOW+100)
+        self.assertEqual(len(self.replies), 1)
+        self.assertEqual(self.state(), (PEER, NOW, NOW+600, 0))
+        self.dispatch(NOW+600)
+        self.accept(msg(MISS_MARKUP), NOW+601)
+        self.dispatch(NOW+602)
+        self.vk.messages.send.assert_called_once()
+
+    def test_miss_then_success(self):
+        self.accept(msg(MISS_MARKUP))
+        self.dispatch(NOW+600)
+        self.accept(msg(MARKUP, stamp=NOW+610), NOW+610)
+        self.assertEqual(self.state()[2], NOW+4210)
+        self.assertIn("60 мин.", self.replies[-1])
+        self.assertNotIn("Промах", self.replies[-1])
+        self.dispatch(NOW+1210)
+        self.vk.messages.send.assert_called_once()
+        self.dispatch(NOW+4210)
+        self.assertEqual(self.vk.messages.send.call_count, 2)
+
+    def test_success_then_miss(self):
+        self.accept(msg())
+        self.accept(msg(MISS_MARKUP, stamp=NOW+3601), NOW+3601)
+        self.assertEqual(self.state()[2], NOW+4201)
+        self.assertIn("10 мин.", self.replies[-1])
+
+    def test_stale_miss_does_not_shorten_hit(self):
+        self.accept(msg())
+        self.accept(msg(MISS_MARKUP, stamp=NOW-100), NOW+1)
+        self.accept(msg(MISS_MARKUP), NOW+2)
+        self.assertEqual(self.state()[2], NOW+3600)
+        self.assertEqual(len(self.replies), 1)
+
+    def test_same_second_hit_takes_priority(self):
+        self.accept(msg(MISS_MARKUP))
+        self.accept(msg())
+        self.assertEqual(self.state()[2], NOW+3600)
+        self.dispatch(NOW+600)
+        self.vk.messages.send.assert_not_called()
+
+    def test_miss_requires_genuine_source_and_matching_owner(self):
+        self.assertFalse(self.accept(msg(MISS_MARKUP, source=-1)))
+        self.assertFalse(self.accept({"from_id": UID, "peer_id": PEER, "text": MISS}))
+        self.assertFalse(self.accept(msg(MISS.replace("10 минут", "5 минут"))))
+        self.assertFalse(self.accept(msg(MISS.split("\n")[0])))
+        self.assertTrue(self.accept(msg(MISS_MARKUP, uid=9)))
+        self.assertIsNone(self.state(9))
+        self.assertIsNone(self.state())
+
+    def test_miss_survives_restart(self):
+        self.accept(msg(MISS_MARKUP, peer=UID))
+        self.db.close()
+        self.db = sqlite3.connect(self.path)
+        wb.ensure_schema(self.db, self.lock)
+        self.dispatch(NOW+600)
+        self.dispatch(NOW+601)
+        self.vk.messages.send.assert_called_once()
+        self.assertEqual(self.vk.messages.send.call_args.kwargs["peer_id"], UID)
+
+    def test_miss_and_hit_independent_players(self):
+        self.accept(msg(MISS_MARKUP))
+        self.accept(msg(VARIANT, uid=9))
+        self.assertEqual(self.state()[2], NOW+600)
+        self.assertEqual(self.state(9)[2], NOW+3600)
+        self.dispatch(NOW+600)
+        self.vk.messages.send.assert_called_once()
+        self.dispatch(NOW+3600)
+        self.assertEqual(self.vk.messages.send.call_count, 2)
 
 if __name__ == "__main__":
     unittest.main()

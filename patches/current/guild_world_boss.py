@@ -1,4 +1,4 @@
-"""Personal, persistent 60-minute world-boss cooldowns from genuine VK forwards."""
+"""Persistent world-boss cooldowns: 60 minutes for a hit, 10 for a miss."""
 import logging
 import re
 import secrets
@@ -9,6 +9,7 @@ LOG = logging.getLogger(__name__)
 # Same official WellDungeon community as the verified guild tax receipts.
 GAME_VK_ID = -182985865
 COOLDOWN_SECONDS = 60 * 60
+MISS_COOLDOWN_SECONDS = 10 * 60
 CHAT_START = 2000000000
 # Serialize timer replacement and notification dispatch, without holding the
 # shared database lock across any VK requests.
@@ -22,6 +23,14 @@ _HIT = re.compile(
     r"💔\ufe0f?\s*Текущее\s+здоровье:\s*(?P<hp>" + _NUMBER + r")\s*/\s*"
     r"(?P<maxhp>" + _NUMBER + r")\s*$",
     re.IGNORECASE | re.DOTALL,
+)
+# Require the full game miss message and the explicit ten-minute cooldown,
+# not unrelated combat misses or text copied by a player.
+_MISS = re.compile(
+    r"^❌\ufe0f?\s*(?P<name>[^,\n]{1,160}),\s*Вы\s+ударили\s+мимо!\s*"
+    r"Попробуйте\s+ещ[её]\s+раз\s+чуть\s+позже\s*"
+    r"\(через\s+10\s+минут\)\.?$",
+    re.IGNORECASE,
 )
 _MENTION = re.compile(r"\[id(\d+)\|([^\]]+)\]", re.IGNORECASE)
 
@@ -50,13 +59,28 @@ def parse_hit(text):
         return None
     if damage <= 0 or maxhp <= 0 or hp > maxhp:
         return None
-    name = match["name"].strip()
+    return _player_identity(match["name"])
+
+
+def _player_identity(name):
+    name = name.strip()
     mention = _MENTION.fullmatch(name)
     owner = int(mention[1]) if mention else None
     label = mention[2] if mention else name
     # Prevent any additional VK mentions or formatting in the display label.
     label = re.sub(r"[\[\]|\r\n]", "", label).strip()[:80] or "Игрок"
     return owner, label
+
+
+def parse_attempt(text):
+    """Return player identity and the cooldown for an authenticated attempt."""
+    hit = parse_hit(text)
+    if hit is not None:
+        return (*hit, COOLDOWN_SECONDS)
+    miss = _MISS.fullmatch(str(text or "").strip())
+    if miss is not None:
+        return (*_player_identity(miss["name"]), MISS_COOLDOWN_SECONDS)
+    return None
 
 
 def ensure_schema(db, lock):
@@ -113,10 +137,10 @@ def handle_forward(db, lock, message, reply, *, now=None):
     for node in forwards[:100]:
         if not isinstance(node, dict) or _integer(node.get("from_id")) != GAME_VK_ID:
             continue
-        hit = parse_hit(node.get("text"))
-        if hit is None:
+        attempt = parse_attempt(node.get("text"))
+        if attempt is None:
             continue
-        owner, label = hit
+        owner, label, cooldown = attempt
         if owner is not None and owner != uid:
             bad_owner = True
             continue
@@ -124,26 +148,34 @@ def handle_forward(db, lock, message, reply, *, now=None):
         if stamp <= 0 or stamp > now + 60:
             bad_time = True
             continue
-        matches.append((stamp, label))
+        matches.append((stamp, label, cooldown))
     if not matches:
         if bad_owner:
-            reply("❌ Перешли свой лог успешного удара по мировому боссу.")
+            reply("❌ Перешли свой лог удара или промаха по мировому боссу.")
             return True
         if bad_time:
             reply("❌ Не удалось определить время удара. Перешли оригинальный лог из игры.")
             return True
         return False
 
-    stamp, label = max(matches, key=lambda hit: hit[0])
-    due = stamp + COOLDOWN_SECONDS
+    stamp, label, cooldown = max(matches, key=lambda attempt: (attempt[0], attempt[2]))
+    due = stamp + cooldown
     with _DISPATCH_LOCK, lock:
         previous = db.execute(
-            "SELECT hit_at FROM guild_world_boss_timers WHERE vk_id=?", (uid,)
+            "SELECT hit_at, due_at, sent FROM guild_world_boss_timers WHERE vk_id=?", (uid,)
         ).fetchone()
         # A second forward to another peer, or a stale original, must never
         # restart / move the active timer or resend its completion alert.
-        if previous is not None and stamp <= int(previous[0]):
-            return True
+        if previous is not None:
+            previous_at, previous_due, previous_sent = map(int, previous)
+            if stamp < previous_at:
+                return True
+            if stamp == previous_at:
+                # A same-second result must not shorten a proven successful hit.
+                # If both outcomes were forwarded separately, prefer the longer
+                # cooldown, without a second overdue alert for a completed timer.
+                if due <= previous_due or (previous_sent and due <= now):
+                    return True
         db.execute("""
             INSERT INTO guild_world_boss_timers
               (vk_id, peer_id, player_name, hit_at, due_at, random_id, sent, retry_at)
@@ -155,9 +187,10 @@ def handle_forward(db, lock, message, reply, *, now=None):
         """, (uid, peer, label, stamp, due, secrets.randbelow(2147483646) + 1))
         db.commit()
 
-    remaining = max(0, min(COOLDOWN_SECONDS, due - now))
+    remaining = max(0, min(cooldown, due - now))
     if remaining:
-        reply("⏱ Таймер мирового босса запущен\n"
+        outcome = "❌ Промах!\n" if cooldown == MISS_COOLDOWN_SECONDS else ""
+        reply(outcome + "⏱ Таймер мирового босса запущен\n"
               f"👤 {_tag(uid, label)}\n"
               f"⚔️ До следующего удара: {_remaining_text(remaining)}")
     # Already expired: the worker emits the same completion alert immediately.
