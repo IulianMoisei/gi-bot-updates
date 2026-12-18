@@ -5,7 +5,7 @@ import threading
 import unittest
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "patches" / "current"))
 import guild_world_boss as wb
 
@@ -53,7 +53,7 @@ class WorldBossTests(unittest.TestCase):
         self.assertEqual(wb.parse_hit(BODY), (None, "Юлиан"))
         self.assertTrue(self.accept(msg(BODY)))
         self.assertIn("60 мин.", self.replies[0])
-        self.assertEqual(self.state(), (PEER, NOW, NOW + 3600, 0))
+        self.assertEqual(self.state(), (UID, NOW, NOW + 3600, 0))
 
     def test_arbitrary_skill_and_damage(self):
         self.assertTrue(self.accept(msg(VARIANT, uid=9)))
@@ -70,7 +70,7 @@ class WorldBossTests(unittest.TestCase):
         self.accept(msg(peer=UID), NOW+20)
         self.accept(msg(stamp=NOW-200), NOW+20)
         self.assertEqual(len(self.replies), 1)
-        self.assertEqual(self.state(), (PEER, NOW, NOW+3600, 0))
+        self.assertEqual(self.state(), (UID, NOW, NOW+3600, 0))
         self.dispatch(NOW+3600)
         self.accept(msg(peer=UID), NOW+3601)
         self.dispatch(NOW+3602)
@@ -153,7 +153,7 @@ class WorldBossTests(unittest.TestCase):
         self.assertTrue(self.accept(msg(MISS)))
         self.assertIn("Промах!", self.replies[0])
         self.assertIn("10 мин.", self.replies[0])
-        self.assertEqual(self.state(), (PEER, NOW, NOW + 600, 0))
+        self.assertEqual(self.state(), (UID, NOW, NOW + 600, 0))
         self.dispatch(NOW+599)
         self.vk.messages.send.assert_not_called()
         self.dispatch(NOW+600)
@@ -176,7 +176,7 @@ class WorldBossTests(unittest.TestCase):
         self.accept(msg(MISS_MARKUP))
         self.accept(msg(MISS_MARKUP, peer=UID), NOW+100)
         self.assertEqual(len(self.replies), 1)
-        self.assertEqual(self.state(), (PEER, NOW, NOW+600, 0))
+        self.assertEqual(self.state(), (UID, NOW, NOW+600, 0))
         self.dispatch(NOW+600)
         self.accept(msg(MISS_MARKUP), NOW+601)
         self.dispatch(NOW+602)
@@ -249,7 +249,7 @@ class WorldBossTests(unittest.TestCase):
         self.assertTrue(self.accept(msg(ANTON, stamp=NOW-720, uid=ANTON_UID)))
         self.assertIn("48 мин.", self.replies[0])
         self.assertIn(f"[id{ANTON_UID}|Антон]", self.replies[0])
-        self.assertEqual(self.state(ANTON_UID), (PEER, NOW-720, NOW+2880, 0))
+        self.assertEqual(self.state(ANTON_UID), (ANTON_UID, NOW-720, NOW+2880, 0))
         self.dispatch(NOW+2879)
         self.vk.messages.send.assert_not_called()
         self.dispatch(NOW+2880)
@@ -271,7 +271,7 @@ class WorldBossTests(unittest.TestCase):
         self.dispatch(NOW+3600)
         messages = [c.kwargs for c in self.vk.messages.send.call_args_list]
         self.assertEqual(len(messages), 2)
-        self.assertTrue(any(f"[id{UID}|Юлиан]" in m["message"] and m["peer_id"] == PEER for m in messages))
+        self.assertTrue(any(f"[id{UID}|Юлиан]" in m["message"] and m["peer_id"] == UID for m in messages))
         self.assertTrue(any(f"[id{ANTON_UID}|Антон]" in m["message"] and m["peer_id"] == ANTON_UID for m in messages))
 
     def test_name_and_skill_do_not_limit_detection(self):
@@ -298,6 +298,65 @@ class WorldBossTests(unittest.TestCase):
                 self.assertIsNone(wb.parse_attempt(log))
                 self.assertFalse(self.accept(msg(log, uid=ANTON_UID)))
         self.assertIsNone(self.state(ANTON_UID))
+
+    def test_chat_forward_sends_ready_reminder_to_dm_only(self):
+        self.assertTrue(self.accept(msg(peer=PEER)))
+        self.assertIn("ЛС сообщества", self.replies[0])
+        self.assertEqual(self.state(), (UID, NOW, NOW + 3600, 0))
+        self.dispatch(NOW+3600)
+        self.vk.messages.send.assert_called_once()
+        self.assertEqual(self.vk.messages.send.call_args.kwargs["peer_id"], UID)
+        self.assertIn("Пора бить мирового босса", self.vk.messages.send.call_args.kwargs["message"])
+
+    def test_miss_in_guild_chat_also_reminds_in_dm(self):
+        self.assertTrue(self.accept(msg(MISS_MARKUP, peer=PEER)))
+        self.assertIn("ЛС сообщества", self.replies[0])
+        self.dispatch(NOW+600)
+        self.vk.messages.send.assert_called_once()
+        self.assertEqual(self.vk.messages.send.call_args.kwargs["peer_id"], UID)
+
+    def test_legacy_pending_chat_timer_migrates_without_changing_due(self):
+        self.accept(msg())
+        self.db.execute(
+            "UPDATE guild_world_boss_timers SET peer_id=?, random_id=123, retry_at=? WHERE vk_id=?",
+            (PEER, NOW+10000, UID)
+        )
+        self.db.commit()
+        self.db.close()
+        self.db = sqlite3.connect(self.path)
+        with patch.object(wb.secrets, "randbelow", return_value=456):
+            wb.ensure_schema(self.db, self.lock)
+        self.assertEqual(self.state(), (UID, NOW, NOW+3600, 0))
+        self.assertEqual(self.db.execute("SELECT random_id, retry_at FROM guild_world_boss_timers").fetchone(), (457, 0))
+        self.dispatch(NOW+3600)
+        self.vk.messages.send.assert_called_once()
+        self.assertEqual(self.vk.messages.send.call_args.kwargs["peer_id"], UID)
+
+    def test_already_delivered_legacy_chat_reminder_not_replayed(self):
+        self.accept(msg())
+        self.db.execute("UPDATE guild_world_boss_timers SET peer_id=?, sent=1 WHERE vk_id=?", (PEER, UID))
+        self.db.commit()
+        wb.ensure_schema(self.db, self.lock)
+        self.dispatch(NOW+3600)
+        self.vk.messages.send.assert_not_called()
+        self.assertEqual(self.state()[3], 1)
+
+    def test_legacy_row_is_safe_even_without_migration(self):
+        self.accept(msg())
+        self.db.execute("UPDATE guild_world_boss_timers SET peer_id=? WHERE vk_id=?", (PEER, UID))
+        self.db.commit()
+        self.dispatch(NOW+3600)
+        self.vk.messages.send.assert_called_once()
+        self.assertEqual(self.vk.messages.send.call_args.kwargs["peer_id"], UID)
+
+    def test_dm_failure_never_falls_back_to_public_chat(self):
+        self.accept(msg())
+        self.vk.messages.send.side_effect = [OSError("DM unavailable"), 12345]
+        self.dispatch(NOW+3600)
+        self.dispatch(NOW+3630)
+        self.assertEqual(self.vk.messages.send.call_count, 2)
+        self.assertTrue(all(call.kwargs["peer_id"] == UID for call in self.vk.messages.send.call_args_list))
+        self.assertEqual(self.state()[3], 1)
 
 if __name__ == "__main__":
     unittest.main()

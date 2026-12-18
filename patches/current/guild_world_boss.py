@@ -108,6 +108,18 @@ def ensure_schema(db, lock):
             CREATE INDEX IF NOT EXISTS guild_world_boss_due
             ON guild_world_boss_timers(sent, due_at, retry_at)
         """)
+        # Older releases stored the guild chat as the delivery destination.
+        # Migrate only unsent timers, preserving the original due time and
+        # preventing already-delivered notifications from being replayed.
+        old_targets = db.execute("""
+            SELECT vk_id FROM guild_world_boss_timers
+            WHERE sent=0 AND peer_id<>vk_id
+        """).fetchall()
+        db.executemany("""
+            UPDATE guild_world_boss_timers
+            SET peer_id=vk_id, random_id=?, retry_at=0
+            WHERE vk_id=? AND sent=0 AND peer_id<>vk_id
+        """, [(secrets.randbelow(2147483646) + 1, uid) for (uid,) in old_targets])
         db.commit()
 
 
@@ -129,6 +141,8 @@ def handle_forward(db, lock, message, reply, *, now=None):
     Accept original immediate forwards only; no pasted text, replies, or
     nested player wrappers. A tagged original must belong to the forwarder.
     Timer identity is the VK player, shared between group chat and DM.
+    The start confirmation goes to the origin, but the due reminder is always
+    sent to the player's own DM by the guild community.
     """
     uid = _integer(message.get("from_id"))
     peer = _integer(message.get("peer_id"))
@@ -191,21 +205,22 @@ def handle_forward(db, lock, message, reply, *, now=None):
               peer_id=excluded.peer_id, player_name=excluded.player_name,
               hit_at=excluded.hit_at, due_at=excluded.due_at,
               random_id=excluded.random_id, sent=0, retry_at=0
-        """, (uid, peer, label, stamp, due, secrets.randbelow(2147483646) + 1))
+        """, (uid, uid, label, stamp, due, secrets.randbelow(2147483646) + 1))
         db.commit()
 
     remaining = max(0, min(cooldown, due - now))
     if remaining:
         outcome = "❌ Промах!\n" if cooldown == MISS_COOLDOWN_SECONDS else ""
+        destination = "\n🔔 Напоминание — в ЛС сообщества." if peer >= CHAT_START else ""
         reply(outcome + "⏱ Таймер мирового босса запущен\n"
               f"👤 {_tag(uid, label)}\n"
-              f"⚔️ До следующего удара: {_remaining_text(remaining)}")
+              f"⚔️ До следующего удара: {_remaining_text(remaining)}" + destination)
     # Already expired: the worker emits the same completion alert immediately.
     return True
 
 
 def send_due(vk, db, lock, *, now=None):
-    """Send due notices, retrying failures with the same VK random_id."""
+    """Send only personal DMs; retry failures with the same VK random_id."""
     now = int(time.time()) if now is None else int(now)
     with lock:
         due_ids = db.execute("""
@@ -217,13 +232,13 @@ def send_due(vk, db, lock, *, now=None):
         with _DISPATCH_LOCK:
             with lock:
                 row = db.execute("""
-                    SELECT peer_id, player_name, hit_at, random_id
+                    SELECT player_name, hit_at, random_id
                     FROM guild_world_boss_timers
                     WHERE vk_id=? AND sent=0 AND due_at<=? AND retry_at<=?
                 """, (uid, now, now)).fetchone()
             if row is None:
                 continue
-            peer, name, stamp, random_id = row
+            name, stamp, random_id = row
             message = f"⚔️ Пора бить мирового босса!\n👤 {_tag(uid, name)}"
             # Persist the next retry time before attempting the send; on
             # process restart VK's same random_id also protects against replay.
@@ -234,8 +249,10 @@ def send_due(vk, db, lock, *, now=None):
                 """, (now + 30, uid, stamp))
                 db.commit()
             try:
+                # Use player ID directly even if a legacy database row was
+                # not migrated. Never fall back to a public guild chat.
                 result = vk.messages.send(
-                    peer_id=peer, message=message, random_id=random_id,
+                    peer_id=uid, message=message, random_id=random_id,
                     disable_mentions=0,
                 )
                 if result is None or result is False:
