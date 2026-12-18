@@ -26,7 +26,10 @@ _HEALTH_LABEL = r"(?:здоровье(?:\s+босса)?|(?:[HН][PР]|ХП)\s+б
 _HIT = re.compile(
     r"^🗡\ufe0f?\s*" + _PLAYER + r",\s*применив\s+.+?,?\s*"
     r"Вы\s+нанесли\s+(?P<damage>" + _NUMBER + r")\s+" + _DAMAGE_WORD + r"!\s*"
-    r"\(за\s+бой:\s*" + _NUMBER + r"\)\s*"
+    # The cumulative damage caption changes independently of the attack.
+    # Require a labelled numeric total, but do not hardcode the label:
+    # "за бой", "в сумме" and other game wording are equivalent here.
+    r"\(\s*[^\W\d_][^():\r\n]{0,59}:\s*" + _NUMBER + r"\s*\)\s*"
     r"💔\ufe0f?\s*Текущее\s+" + _HEALTH_LABEL + r":\s*(?P<hp>" + _NUMBER + r")\s*/\s*"
     r"(?P<maxhp>" + _NUMBER + r")\s*$",
     re.IGNORECASE | re.DOTALL,

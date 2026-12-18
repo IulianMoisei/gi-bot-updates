@@ -14,6 +14,8 @@ UID = 621499736
 PEER = 2000000123
 BODY = "🗡Юлиан, применив Рассечение (306% эфф.), Вы нанесли 7186 повреждений! (за бой: 7186)\n💔Текущее здоровье: 26593338/31200000"
 MARKUP = BODY.replace("Юлиан", "[id621499736|Юлиан]")
+SUM_BODY = "🗡Юлиан, применив Рассечение (306% эфф.), Вы нанесли 4399 повреждений! (в сумме: 11585)\n💔Текущее здоровье: 15741974/31200000"
+SUM_MARKUP = SUM_BODY.replace("Юлиан", f"[id{UID}|Юлиан]")
 MISS = "❌Юлиан, Вы ударили мимо!\nПопробуйте еще раз чуть позже\n(через 10 минут)."
 MISS_MARKUP = MISS.replace("Юлиан", "[id621499736|Юлиан]")
 # Synthetic player ID for the screenshot test; no dependency on a real ID.
@@ -357,6 +359,46 @@ class WorldBossTests(unittest.TestCase):
         self.assertEqual(self.vk.messages.send.call_count, 2)
         self.assertTrue(all(call.kwargs["peer_id"] == UID for call in self.vk.messages.send.call_args_list))
         self.assertEqual(self.state()[3], 1)
+
+    def test_exact_sum_screenshot_delivers_private_reminder(self):
+        self.assertEqual(wb.parse_attempt(SUM_BODY), (None, "Юлиан", 3600))
+        self.assertEqual(wb.parse_attempt(SUM_MARKUP), (UID, "Юлиан", 3600))
+        # The screenshot's 10:15 hit was forwarded two minutes later.
+        self.assertTrue(self.accept(msg(SUM_MARKUP, stamp=NOW-120)))
+        self.assertIn("58 мин.", self.replies[0])
+        self.assertIn("ЛС сообщества", self.replies[0])
+        self.assertEqual(self.state(), (UID, NOW-120, NOW+3480, 0))
+        self.dispatch(NOW+3479)
+        self.vk.messages.send.assert_not_called()
+        self.dispatch(NOW+3480)
+        self.vk.messages.send.assert_called_once()
+        self.assertEqual(self.vk.messages.send.call_args.kwargs["peer_id"], UID)
+
+    def test_total_caption_wording_does_not_change_cooldown(self):
+        for caption in ("за бой", "в сумме", "всего", "суммарно", "Итого", "общий урон", "накопленный урон"):
+            for health in ("Текущее здоровье", "Текущее HP босса"):
+                with self.subTest(caption=caption, health=health):
+                    log = SUM_MARKUP.replace("в сумме", caption).replace("Текущее здоровье", health)
+                    self.assertEqual(wb.parse_attempt(log), (UID, "Юлиан", 3600))
+
+    def test_new_caption_still_requires_positive_hit_and_numeric_total_hp(self):
+        for log in (SUM_MARKUP.replace("4399 повреждений", "0 повреждений"),
+                    SUM_MARKUP.replace("в сумме: 11585", "в сумме: нет"),
+                    SUM_MARKUP.replace("в сумме: 11585", "11585"),
+                    SUM_MARKUP.split("\n")[0]):
+            with self.subTest(log=log):
+                self.assertIsNone(wb.parse_attempt(log))
+                self.assertFalse(self.accept(msg(log)))
+        self.assertIsNone(self.state())
+
+    def test_sum_forward_cannot_start_twice(self):
+        self.accept(msg(SUM_MARKUP))
+        self.accept(msg(SUM_MARKUP, peer=UID), NOW+120)
+        self.assertEqual(len(self.replies), 1)
+        self.assertEqual(self.state(), (UID, NOW, NOW+3600, 0))
+        self.dispatch(NOW+3600)
+        self.dispatch(NOW+3601)
+        self.vk.messages.send.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()
