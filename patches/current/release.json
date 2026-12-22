@@ -1,8 +1,9 @@
 {
-  "version": "2026.12.22.2",
+  "version": "2026.12.22.3",
   "files": [
     "bot.py",
     "guild_trade_shop.py",
-    "guild_trade_queue.py"
+    "guild_trade_queue.py",
+    "guild_player_profiles.py"
   ]
 }
