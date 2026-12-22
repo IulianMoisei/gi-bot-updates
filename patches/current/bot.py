@@ -23,6 +23,7 @@ import guild_world_boss
 import guild_courier_transfers
 import guild_wd_chat_monitor
 import guild_warehouse_orders
+import guild_tenant
 import guild_book_preorders
 import guild_trade_queue
 import guild_virtual_book_reserve
@@ -53,7 +54,7 @@ if not TOKEN:
  try:
   _legacy=json.loads((ROOT/'config.json').read_text(encoding='utf-8-sig'))
   _legacy_group=int(_legacy.get('group_id') or 0)
-  _wanted_group=int(os.getenv('VK_GROUP_ID') or 236983089)
+  _wanted_group=int(os.getenv('VK_GROUP_ID') or 232814401)
   if _legacy_group == _wanted_group:
    TOKEN=str(_legacy.get('group_token') or '').strip()
    if TOKEN:
@@ -69,15 +70,15 @@ WD_NOTIFICATIONS=os.getenv('WD_NOTIFICATIONS','1')=='1'
 # all categories: no overlapping workers or duplicate requests per event type.
 # 1.5 seconds ≈ 0.67 API requests/s, leaving room for other WellDungeon calls.
 WD_POLL_SECONDS=max(1.0, float(os.getenv('WD_FAST_POLL_SECONDS','1.5')))
-GROUP=int(os.getenv('VK_GROUP_ID','236983089'))
-if GROUP != 236983089:
- LOG.warning('VK_GROUP_ID is %s, expected group 236983089; check .env', GROUP)
+GROUP=int(os.getenv('VK_GROUP_ID','232814401'))
+if GROUP == 236983089:
+ LOG.warning('Guild bot configured with trade community ID %s; verify VK_GROUP_ID and token', GROUP)
 CODER={621499736} | {int(s) for s in os.getenv('CODER_VK_IDS','').split(',') if s.strip().isdigit()}
 DB=sqlite3.connect(ROOT/'guilds.sqlite3', check_same_thread=False)
 DB.row_factory=sqlite3.Row
 LOCK=threading.RLock()
 CATS=['Активки','Пассивки','Адмы','Ингредиенты','Стройка','Карты','Кольца','Снаряжение','Питомцы','Души']
-DEFAULTS={'riddles':True,'notices':False,'multi_currency':False,'shards_enabled':False,'guild_price_percent':90,'warehouse_prefix':'хочу','command_prefix':'банк','tax_separate':True,'tax_cumulative':True,'tax_gold_elites':True,'access_withdraw':True,'access_books':True,'access_transfer':True,'access_gold_to_currency':True,'access_currency_to_gold':False,'access_merchants':True,'access_other_guilds':True,'shard_price':520,'auction_discount':10,'auction_scan_hours':15,'warehouse_commission':5,'warehouse_custodians':[],'gm_balance_deduct':True,'currency_names':['💳 Валюта','💰 Вторая','🔴 Третья'],'category_currency':{c:1 for c in CATS},'item_limits':{},'role_permissions':{}}
+DEFAULTS={'riddles':True,'notices':False,'multi_currency':False,'shards_enabled':False,'guild_price_percent':90,'warehouse_prefix':'хочу','command_prefix':'банк','balance_command':'/инфо','tax_separate':True,'tax_cumulative':False,'tax_gold_elites':True,'access_withdraw':True,'access_books':True,'access_transfer':True,'access_gold_to_currency':True,'access_currency_to_gold':False,'access_merchants':True,'access_other_guilds':True,'shard_price':520,'auction_discount':10,'auction_scan_hours':15,'warehouse_commission':5,'warehouse_custodians':[],'gm_balance_deduct':True,'currency_names':['💳 Валюта','💰 Вторая','🔴 Третья'],'category_currency':{c:1 for c in CATS},'item_limits':{},'role_permissions':{}}
 # Seven configurable notification groups. Arena/ruler/healer share G.N.P.
 # Warehouse balance credits are NOT a subscription category: they continue
 # to be processed from verified guild-chat events independently of this menu.
@@ -127,6 +128,7 @@ with LOCK:
  guild_bank_operations.ensure_schema(DB)
  auction_changes.ensure_schema(DB)
  auction_changes.merge_legacy_report_baselines(DB)
+ DB.execute('CREATE TABLE IF NOT EXISTS guild_payment (guild_id INTEGER PRIMARY KEY, expires INTEGER NOT NULL)')
  guild_market_controls.ensure_schema(DB)
  guild_buffs.schema(DB,LOCK)
  guild_world_boss.ensure_schema(DB,LOCK)
@@ -226,6 +228,8 @@ def update_choice(gid, field, value, observed_rev, uid):
    assignments[category]=active[(active.index(old)+1)%len(active)] if old in active else 1
    result=assignments[category]
   elif field=='tax_cumulative':
+   guild_taxes.ensure_schema(DB,LOCK)
+   guild_taxes.set_mode(DB,gid,bool(value))
    d[field]=bool(value)
    result=d[field]
   else:raise ValueError('Invalid choice')
@@ -244,6 +248,57 @@ def savecfg(gid, d, uid, action):
   DB.execute('UPDATE guilds SET settings=? WHERE id=?',(json.dumps(d,ensure_ascii=False),gid))
   DB.commit()
  execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',(gid,uid,action,json.dumps(d,ensure_ascii=False)))
+
+# Guild-scoped balance command. Do not change the bank or warehouse prefix.
+_BALANCE_COMMAND_RE = re.compile(r'/[а-яёa-z][а-яёa-z0-9_-]{1,29}', re.I)
+_BALANCE_SETTING_RE = re.compile(r'^/префикс\s+баланс(?:\s+(.*))?$', re.I|re.S)
+_BALANCE_RESERVED = frozenset((
+ 'апо аук баф валюта версия выдать гильдии гильдия голос доп жор заказ заказы '
+ 'исключить кодер команды комиссия курс лимит меню мой налог налоги начать '
+ 'обновить огонь оплата отмена отменить подключить помощь помощь_банка префикс призыв '
+ 'рассылка регистрация свет склад список ссылки старт start токен цена чистка '
+ 'гм офицер разжаловать модератор игрок начислить списать получить передать выдача '
+ 'пополнение пополнить положить корректировка корректирока цены изменить сокр забрать'
+).split())
+
+def balance_command(cfg):
+ value=str(cfg.get('balance_command') or '/инфо').strip().casefold()
+ return value if _BALANCE_COMMAND_RE.fullmatch(value) else '/инфо'
+
+def balance_prefix_setting(g,uid,text):
+ """Return a reply for the exact setting command, or None for other text."""
+ match=_BALANCE_SETTING_RE.fullmatch(text.strip())
+ if not match:return None
+ gid=int(g['id'])
+ if not has(gid,uid,'ГМ'):
+  return '⛔ Изменять команду баланса могут только ГМ и Кодер.'
+ raw=(match.group(1) or '').strip().casefold()
+ if not raw:
+  return f'🏧 Текущая команда баланса: {balance_command(jcfg(g))}\nФормат: /префикс баланс /инфо'
+ value='/инфо' if raw=='сброс' else raw
+ if not _BALANCE_COMMAND_RE.fullmatch(value):
+  return '❌ Команда должна начинаться с / и содержать 2–30 букв, цифр, дефисов или _. Например: /префикс баланс /инфо'
+ with LOCK:
+  fresh=DB.execute('SELECT * FROM guilds WHERE id=?',(gid,)).fetchone()
+  if fresh is None:return '❌ Гильдия не найдена.'
+  cfg=jcfg(fresh)
+  dynamic={str(cfg.get(k) or '').strip().casefold().lstrip('/') for k in ('warehouse_prefix','command_prefix')}
+  if str(cfg.get('warehouse_prefix') or '').casefold()=='хочу':dynamic.add('зочу')
+  if value[1:] in _BALANCE_RESERVED or value[1:] in dynamic:
+   return '❌ Эта команда уже используется. Выбери другое название.'
+  # Update only this key and revision, in the same transaction as the audit.
+  stored=json.loads(fresh['settings'])
+  stored['balance_command']=value
+  stored['_rev']=int(stored.get('_rev',0))+1
+  try:
+   DB.execute('UPDATE guilds SET settings=? WHERE id=?',(json.dumps(stored,ensure_ascii=False),gid))
+   DB.execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',
+              (gid,uid,'balance_command',json.dumps({'value':value},ensure_ascii=False)))
+   DB.commit()
+  except Exception:
+   DB.rollback();LOG.exception('Balance command setting failed guild=%s',gid)
+   return '❌ Не удалось сохранить команду баланса.'
+ return f'✅ Команда баланса изменена.\n🏧 Теперь: {value}'
 
 def mailing_enabled(gid,uid):
  row=fetch('SELECT enabled FROM mailing_preferences WHERE guild_id=? AND vk_id=?',(gid,uid))
@@ -277,6 +332,40 @@ def read_multiplier_command(text):
  trophy=float(m.group(3).replace(',','.'))
  if gold>10 or trophy>10:return None
  return target,gold,trophy
+
+def personal_tax_command(vk,m,g,uid):
+ txt=str(m.get('text') or '').strip()
+ if not has(g['id'],uid,'ГМ'):return '⛔ Только ГМ или Кодер.'
+ match=re.fullmatch(r'/налог\s+(личные\s+множители|добавить)\s*(.*?)\s*=\s*([+-]?\d+(?:[.,]\d+)?)\s*/\s*([+-]?\d+(?:[.,]\d+)?)\s*(.*?)',txt,re.I)
+ if not match:return 'Формат: /налог личные множители = 1/1 или /налог добавить = +2/+30. Ответь игроку, перешли сообщение или добавь ссылку VK.'
+ mode='add' if match[1].casefold()=='добавить' else 'multipliers'
+ arg=(match[2] or match[5]).strip()
+ if match[2] and match[5]:return '❌ Укажи только одну ссылку.'
+ target=None
+ if arg:
+  link=re.fullmatch(r'https?://(?:m\.)?vk\.(?:com|ru)/([\w.]+)/*',arg,re.I)
+  if link:
+   try:
+    found=vk.utils.resolveScreenName(screen_name=link[1]);target=int(found['object_id']) if found.get('type')=='user' else None
+   except Exception:pass
+  else:target=parse_id(arg)
+ else:
+  nodes=[m.get('reply_message') or {}]+list(m.get('fwd_messages') or [])
+  ids={int(n.get('from_id') or 0) for n in nodes if int(n.get('from_id') or 0)>0}
+  if len(ids)==1:target=ids.pop()
+ if not target or not member(g['id'],target):return '❌ Не удалось определить зарегистрированного игрока этой ГИ.'
+ try:
+  if mode=='add':
+   gold,rep=int(match[3]),int(match[4])
+   if max(abs(gold),abs(rep))>1000000000:raise ValueError()
+  else:
+   gold,rep=(float(match[i].replace(',','.')) for i in (3,4))
+   if not (0<=gold<=10 and 0<=rep<=10):raise ValueError()
+ except ValueError:return '❌ Некорректные значения: множители 0–10, корректировки целыми числами.'
+ mid=m.get('conversation_message_id') or m.get('id')
+ if mode=='add' and not mid:return '❌ Нет ID сообщения для защиты от повторного начисления.'
+ source=f'manual:{m.get("peer_id",uid)}:{mid}'
+ return f'[id{target}|{vname(vk,target)}]\n'+guild_taxes.manual_change(DB,LOCK,g['id'],uid,target,mode,gold,rep,source)
 
 def ensure_bank_account(gid, uid):
  """Create a zero-balance account for a VK participant in a connected guild chat.
@@ -483,8 +572,7 @@ def limit_category_icon(cat):
 def warehouse_counts_for_guild(g):
  try:
   count=len(allrows('SELECT id FROM guilds'))
-  token=os.getenv('WD_GUILD_TOKEN_'+str(g['id']),'').strip()
-  if not token and count==1:token=WD_TOKEN
+  token=guild_warehouse_orders.resolve_token(g['id'],count)
   if not token:return {},False
   # Price screens may use a short-lived cached stock snapshot; do not block
   # the whole chat for 17 seconds if WellDungeon has a network outage.
@@ -606,13 +694,47 @@ def money_fmt(value):
  return value.rstrip('0').rstrip(',') if ',' in value else value
 
 
+def payment_state(g):
+ if guild_tenant.is_home(g['id']):return -1
+ row=fetch('SELECT expires FROM guild_payment WHERE guild_id=?',(g['id'],))
+ return int(row[0]) if row else 0
+
+def payment_screen(g,uid):
+ from datetime import timezone,timedelta
+ expires=payment_state(g)
+ status='Навсегда' if expires==-1 else (datetime.fromtimestamp(expires,timezone(timedelta(hours=3))).strftime('%Y-%m-%d %H:%M:%S')+' (МСК)' if expires else 'Не оплачен')
+ title='📝 Раздел оплаты бота.\n⌛ Бот активен: '+status if expires==-1 else '📝 Раздел оплаты бота.\n⌛ Бот активен до: '+status
+ if expires!=-1 and expires<=time.time():title+='\n🔴 Срок оплаты истёк.'
+ title+='\nРеквизиты для оплаты и стоимость можно узнать у [id621499736|кодера].'
+ rows=[]
+ if uid in CODER:
+  gid=int(g['id'])
+  rows=[[button(label,f'payment:{gid}:{delta}','positive') for label,delta in [('+1 день',1),('+10 дней',10),('+30 дней',30)]],[button('+Навсегда',f'payment:{gid}:forever','positive')],[button(label,f'payment:{gid}:{delta}','negative') for label,delta in [('-1 день',-1),('-10 дней',-10),('-30 дней',-30)]]]
+ return title,rows+back('home')
+
+def payment_change(g,uid,code):
+ if uid not in CODER:return '⛔ Только Кодер может менять срок оплаты.'
+ parts=code.split(':')
+ if len(parts)!=3 or parts[1]!=str(g['id']) or parts[2] not in ('1','10','30','-1','-10','-30','forever'):return '❌ Некорректная кнопка оплаты.'
+ with LOCK:
+  old=payment_state(g)
+  if old==-1:return '♾️ Бессрочный доступ сохранён.'
+  now=int(time.time());delta=parts[2]
+  new=-1 if delta=='forever' else max(0,(max(now,old) if int(delta)>0 else old)+int(delta)*86400)
+  DB.execute('INSERT INTO guild_payment(guild_id,expires) VALUES(?,?) ON CONFLICT(guild_id) DO UPDATE SET expires=excluded.expires',(g['id'],new))
+  DB.execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',(g['id'],uid,'payment_change',json.dumps({'old':old,'new':new})))
+  DB.commit()
+ return '✅ Срок оплаты обновлён.'
+
 def screen(g,uid,which,vk=None):
+ if which=='payment':return payment_screen(g,uid)
  cfg=jcfg(g); name=g['name'];admin=has(g['id'],uid,'ГМ')
  header=f'🏰 {name}\n'
- if which=='home':return f'🖥️ Главное меню гильдии {name}',[[button('👤 Профиль','profile'),button('⚙️ Настройки','settings')],[button('ℹ️ Помощь','help')]]
+ if which=='home':return f'🖥️ Главное меню гильдии {name}',[[button('👤 Профиль','profile'),button('⚙️ Настройки','settings')],[button('💳 Оплата','payment'),button('ℹ️ Помощь','help')]]
  if which=='profile':
   m=member(g['id'],uid)
   r=role(g['id'],uid) or 'Игрок'
+  if r=='Модератор':r='Офицер'
   full_name=vname(vk,uid) if vk is not None else str(uid)
   # A guild may have separate nicknames; absent a custom nickname, use first VK name.
   nickname=(full_name.split(' ')[0] if full_name else str(uid))
@@ -623,7 +745,7 @@ def screen(g,uid,which,vk=None):
   tg=m['tax_gold'] if m else 0
   tt=m['tax_trophies'] if m else 0
   tax_type='Раздельный' if cfg.get('tax_separate',True) else 'Совместный'
-  tax_method='Накопительный' if cfg.get('tax_cumulative',True) else 'Разовый'
+  tax_method='Накопительный' if cfg.get('tax_cumulative',False) else 'Разовый'
   # No tax calculation is implemented yet; do not invent a quota or a collection status.
   goal_gold=cfg.get('tax_goal_gold')
   goal_trophies=cfg.get('tax_goal_trophies')
@@ -659,22 +781,20 @@ def screen(g,uid,which,vk=None):
         f'⠀⠀⠀⠀⠀⠀ {trophy_view}🏅\n\n'
         f'🔔Подписки:\n⠀' + ('✅ Рассылка гильдии' if mailing_enabled(g["id"],uid) else '❌ Рассылка гильдии отключена'))
   return body,back()
- if which=='help':return '🆘 Раздел помощи',[[button('🆘 Общие положения','help_general')],[button('💰 Налоги','help_taxes'),button('🏰 Осада','help_siege')],[button('📘 Общие команды','help_commands'),button('👮 Админ. команды','help_admin')],[button('ℹ️ Доп. команды','help_more'),button('📚 Жор книг','help_books')],[button('📰 Газета','help_news')]]+back()
- if which=='help_general':return ('ГК РФ Статья 908. Хранение товаров складом общего пользования.\n1. Товарный склад признается складом общего пользования, если из закона, иных правовых актов вытекает, что он обязан принимать товары на хранение от любого товаровладельца.\n2. Договор складского хранения, заключаемый товарным складом общего пользования, признается публичным договором (статья 426).\n\nИзначально здесь планировалось общее описание бота.\n\nВ боте предусмотрены:\n🔹 Склад с валютой и настройкой категорий\n🔹 Настройки гильдии\n🔹 Счётчик налогов\n🔹 Счётчик осады\n🔹 Прогресс профиля\n🔹 Ответы на загадки\n🔹 Счётчик игр отшельника\n🔹 Дополнительные модули (по мере реализации).'),back('help')
- if which=='help_taxes':return ('💰 Налоги собираются еженедельно с 08:00 субботы до 23:59 воскресенья.\nРаздельный — отдельно золото и трофеи; совместный — конвертация по отдельным правилам (пока не активирована).\nРазовый — сброс по окончании срока; накопительный — перенос остатка и долга.\nТочные значения нормы задаются администрацией.'),back('help')
- if which=='help_siege':return ('🏰 Осада — сбор и обработка логов через пересланные сообщения.\nПланируемые команды: /осада за гильдию, /осада список, /осада тег.\nМодуль осады пока информационный.'),back('help')
+ if which=='help':return '🆘 Раздел помощи',[[button('🆘 Общие положения','help_general'),button('💰 Налоги','help_taxes')],[button('📘 Общие команды','help_commands'),button('👮 Админ. команды','help_admin')],[button('ℹ️ Доп. команды','help_more'),button('📚 Жор книг','help_books')]]+back()
+ if which=='help_general':return ('В боте предусмотрены:\n🔹 Склад с валютой и настройкой категорий\n🔹 Настройки гильдии\n🔹 Счётчик налогов\n🔹 Прогресс профиля\n🔹 Ответы на загадки'),back('help')
+ if which=='help_taxes':return ('💰 Налоги собираются еженедельно с 08:00 субботы до 23:59 воскресенья.\nРазовый — сброс по окончании срока; накопительный — перенос остатка и долга.\nТочные значения нормы задаются ГМ.'),back('help')
  if which=='help_commands':
   prefix=cfg.get('command_prefix') or 'Банк'
-  return (f'📘 Общие команды:\n{prefix} регистрация — регистрация в чате гильдии\n/инфо — проверить баланс и должность\nцена ПРЕДМЕТ — рыночная цена (без /)\n{prefix} начислить СУММА [ВАЛЮТА] — ответом игроку (ГМ/Кодер)\n{prefix} списать СУММА [ВАЛЮТА] — списать в минус (ГМ/офицер/Кодер)\n{prefix} баланс гм вкл/выкл — списание при выдаче руководству (ГМ/Кодер)\n{prefix} корректировка — текущие цены и изменения (ГМ/офицер/Кодер)\n{prefix} цены [КАТЕГОРИЯ] — капитал склада и цены (включая 🍥 Души)\n{prefix} изменить цену ПРЕДМЕТ 5000/аук — ГМ и Кодер\n{prefix} изменить цены КАТЕГОРИЯ 5000/аук — ГМ и Кодер\n{prefix} сокр ПРЕДМЕТ = СОКРАЩЕНИЕ — ГМ и Кодер\n{prefix} сокр расправа — добавить короткое название\n/меню — открыть меню в ЛС\n/обновить клавиатуру — восстановить меню.'),back('help')
- if which=='help_admin':return ('👮 Команды Кодера (в чате):\n/подключить гильдию НАЗВАНИЕ — подключение именно текущей беседы\n/гм ID — назначить ГМ этой гильдии\n\nКоманды ГМ (в чате):\n/модератор ID — назначить модератора\n/игрок ID — вернуть должность игрока\n/префикс ТЕКСТ — изменить префикс\n/лимит предметов ПРЕДМЕТ/ЛИМИТ — задать лимит (строки через перенос)\n/рассылка ТЕКСТ — отправить объявление подписанным игрокам\nНикаких API-списаний по этим командам нет.'),back('help')
+  return (f'📘 Общие команды:\n{prefix} регистрация — регистрация в чате гильдии\n{balance_command(cfg)} — проверить баланс и должность\nцена ПРЕДМЕТ — рыночная цена (без /)\n{prefix} начислить СУММА [ВАЛЮТА] — ответом, пересылом или ссылкой (ГМ/Кодер/Офицер)\n{prefix} списать СУММА [ВАЛЮТА] — списать в минус (ГМ/Офицер/Кодер)\n{prefix} баланс гм вкл/выкл — списание при выдаче руководству (ГМ/Кодер)\n{prefix} корректировка — текущие цены и изменения (ГМ/офицер/Кодер)\n{prefix} цены [КАТЕГОРИЯ] — капитал склада и цены (включая 🍥 Души)\n{prefix} изменить цену ПРЕДМЕТ 5000/аук — ГМ и Кодер\n{prefix} изменить цены КАТЕГОРИЯ 5000/аук — ГМ и Кодер\n{prefix} сокр ПРЕДМЕТ = СОКРАЩЕНИЕ — ГМ и Кодер\n{prefix} сокр расправа — добавить короткое название (ГМ/Кодер)\nчистыми з100 / о100 — сумма передачи\nгрязными з4000 / о500 — сумма получения\n/меню — открыть меню в ЛС\n/обновить клавиатуру — восстановить меню.'),back('help')
+ if which=='help_admin':return ('👮 Команды Кодера (в чате):\n/подключить гильдию НАЗВАНИЕ — подключение текущей беседы\n/гм ссылка/пересыл/ответом — назначить ГМ этой гильдии\n\n👑 Команды ГМ (в чате):\n/офицер ссылка/пересыл/ответом — назначить Офицера\n/разжаловать ссылка/пересыл/ответом — сбросить должность\n/префикс ТЕКСТ — изменить префикс\n/префикс баланс /инфо — сменить команду баланса (ГМ/Кодер)\n/комиссия вкл или выкл — компенсация комиссии вывода\n\n📩 Команды через группу ГИ:\n/лимит предметов ПРЕДМЕТ/ЛИМИТ — задать лимит (строки через перенос)\n/рассылка ТЕКСТ — отправить объявление подписанным игрокам данной гильдии'),back('help')
  if which=='help_more':return ('ℹ️ Дополнительные команды:\n/лимит предметов — задать лимиты склада\n/обновить клавиатуру — восстановить ЛС-меню\nУправление валютой и складом появится после подключения индивидуального API-токена гильдии.'),back('help')
- if which=='help_books':return ('📚 Жор книг — список книг и интересов участников. Команды из образца: /жор, +жор НАЗВАНИЕ, -жор НАЗВАНИЕ. Система учёта пока не активирована.'),back('help')
- if which=='help_news':return ('📰 Газета — объявления гильдий. Планируемые команды: /газета, +газета ТЕКСТ, -газета. Объявления пока не публикуются.'),back('help')
+ if which=='help_books':return ('📚 Жор книг — список книг и интересов участников.\n/жор — список книг и количество игроков.\n+жор НАЗВАНИЕ — добавить книгу в личный список.\n-жор НАЗВАНИЕ — убрать книгу из личного списка.\nМожно указать несколько книг через запятую.\nПример: +жор рассечение, слабое исцеление\n\nВажно: в боте есть система заказов, поэтому эта функция необязательна.'),back('help')
  if which=='settings':return header+'⚙️ Настройки гильдии'+('' if admin else '\nТолько просмотр, изменения доступны ГМ.'),[[button('🔔 Получать рассылки: '+('Вкл' if mailing_enabled(g['id'],uid) else 'Выкл'),'mailing_toggle','positive' if mailing_enabled(g['id'],uid) else 'negative')],[button('⚙️ Настройка гильдии','guild_settings')]]+back()
  if which=='guild_settings':return header+'⚙️ Список настроек',[[button('🌐 Глобальные настройки','global')],[button('💳 Валюта','currency'),button('💰 Налоги','tax')],[button('📦 Лимиты','limits')],[button('🚧 Доступы','access')]]+back('settings')
  if which=='global':
   return (header+'🌐 Глобальные настройки\\n❓ Ответы на загадки: '+('🟢 Вкл' if cfg.get('riddles') else '🔴 Выкл'),
-   [[button('🛒 Префикс склада','prefix_warehouse'),button('🔑 Префикс команд','prefix_command')],
+   [[button('🛒 Префикс склада','prefix_warehouse'),button('🔑 Префикс команд','prefix_command'),button('🏧 Баланс','prefix_balance')],
     [button('💸 Скидка аукциона','auction'),button('💎 Цена 1 осколка','shard')],
     [button('👌 Комиссия склада','commission'),togg('❓ Ответы на загадки','riddles',cfg)],
     [button('📢 Уведомления','notice_settings')]]+back('guild_settings'))
@@ -755,10 +875,14 @@ def screen(g,uid,which,vk=None):
   rows.append([button('◀ Стр. 1','categories') if page==2 else button('Стр. 2 ▶','categories:2')])
   return 'Выбор валюты для категорий (стр. '+str(page)+'/2):\n'+legend,rows+back('currency')
  if which=='tax':
+  guild_taxes.ensure_schema(DB,LOCK)
+  with LOCK:
+   mode=DB.execute('SELECT cumulative FROM guild_tax_mode WHERE guild_id=?',(g['id'],)).fetchone()
+  cumulative=bool(mode and mode[0])
   return (header+'💰 Налоговая служба\n📅 Учёт по неделям.\n🏅 Элитки и 🪙 золото отдельно.\nСбор из подтверждённых логов ГМ.',[
-    [button('💰 Мой налог','tax_account')],
     [button('📋 Налоговые счета','tax_list'),button('⚙️ Настройки','tax_rules')],
-    [button('📌 Льготы/Штрафы','tax_penalties'),button('ℹ️ Помощь','help_taxes')]
+    [button('📌 Льготы/Штрафы','tax_penalties')],
+    [button('Разовый','tax_once:'+str(cfg.get('_rev',0)),'negative' if cumulative else 'positive'),button('Накопительный','tax_acc:'+str(cfg.get('_rev',0)),'positive' if cumulative else 'negative')]
    ]+back('guild_settings'))
  if which=='tax_rules':return guild_taxes.settings_text(DB,LOCK,g['id']),back('tax')
  if which=='tax_account':return guild_taxes.account_text(DB,LOCK,g['id'],uid),back('tax')
@@ -773,15 +897,12 @@ def screen(g,uid,which,vk=None):
    person=item['vk_id']
    label=vname(vk,person) if vk else str(person)
    lines.append(f'└ {item["gold"]:g}🌕  {item["trophies"]:g}🏅: [id{person}|{label}]')
-  lines.extend(['','ℹ️ Для настройки ГМ и Кодер используют:',
-   '/налог личные множители ID = ЗОЛОТО/ТРОФЕИ',
-   'Пример: /налог личные множители 123456 = 1.5/0.5',
-   'В беседе можно ответить на сообщение игрока без ID:',
-   '/налог личные множители = 1.5/0.5',
-   '1/1 — убрать ручную корректировку.',
-   'Меньше 1 — льгота, больше 1 — штраф.',
-   'Эти значения пока только сохраняются; автоматический расчёт налогов не подключён.'])
-  return '\\n'.join(lines)[:3900],back('tax')
+  lines.extend(['','ℹ️ ГМ и Кодер: ответом, пересылом или со ссылкой VK:',
+   '/налог личные множители = 1/1',
+   'Золото/репа: 0 — освобождение, 1 — стандарт, больше 1 — штраф.',
+   '/налог добавить = +2/+30',
+   'Плюс начисляет, минус списывает уплаченный налог текущей недели.'])
+  return '\n'.join(lines)[:3900],back('tax')
  if which=='limits':
   return header+'📦 Настройка лимитов склада:',[[button('📦 Посмотреть лимиты','limits_categories')],[button('📦 Лимит предметов на складе','limits_edit')]]+back('guild_settings')
  if which=='limits_categories' or which.startswith(('limits_page:','limits_cat:')):
@@ -836,6 +957,12 @@ def screen(g,uid,which,vk=None):
           'Чтобы изменить, напиши в ЛС сообщества:\n'
           '/префикс команд НОВЫЙ\n'
           'Например: /префикс команд банк'),back('global')
+ if which=='prefix_balance':
+  return (f'🏧 Команда баланса гильдии «{name}»\n'
+          f'Текущее значение: {balance_command(cfg)}\n\n'
+          'Изменить: /префикс баланс /инфо\n'
+          'Сбросить: /префикс баланс сброс\n'
+          'Доступно ГМ и Кодеру в чате или ЛС сообщества.'),back('global')
  if which=='auction':
   discount=int(cfg.get('auction_discount',10))
   slices=int(cfg.get('auction_scan_hours',15))//3
@@ -1042,7 +1169,75 @@ def handle_limits_command(vk, peer, uid, g, txt, respond):
  details='\n'.join(f'• {key.split("/",1)[1]}: {value} шт.' if value>=0 else f'• {key.split("/",1)[1]}: без лимита' for key,value in changes.items())
  return respond(f'✅ Лимиты сохранены: {len(changes)}\n{details}\nЗначение -1 отключает ограничение.')
 
-def guild_market_price(query,g):
+_QUOTE_REFRESH=ThreadPoolExecutor(max_workers=2,thread_name_prefix='QuoteStockRefresh')
+_QUOTE_REFRESH_LOCK=threading.Lock()
+_QUOTE_REFRESH_PENDING=set()
+_QUOTE_REFRESH_LAST={}
+def _refresh_quote_stock(g):
+ key=str(g['id'])
+ try:warehouse_counts_for_guild(g)
+ finally:
+  with _QUOTE_REFRESH_LOCK:_QUOTE_REFRESH_PENDING.discard(key)
+def _schedule_quote_stock(g):
+ key=str(g['id']);now=time.monotonic()
+ with _QUOTE_REFRESH_LOCK:
+  if key in _QUOTE_REFRESH_PENDING or now-_QUOTE_REFRESH_LAST.get(key,-1000)<30:return
+  _QUOTE_REFRESH_PENDING.add(key);_QUOTE_REFRESH_LAST[key]=now
+  _QUOTE_REFRESH.submit(_refresh_quote_stock,g)
+
+def unified_order_list(vk,m,g):
+ uid=int(m['from_id']); gid=int(g['id']); peer=int(m['peer_id'])
+ if uid not in CODER:return send(vk,peer,'⛔ Список заказов доступен Кодеру.')
+ with LOCK:
+  modern=DB.execute("SELECT * FROM guild_trade_orders WHERE guild_id=? AND status IN ('open','requested','processing','uncertain') ORDER BY id",(gid,)).fetchall()
+  legacy=DB.execute("SELECT * FROM guild_book_preorders WHERE guild_id=? AND status IN ('pending','ready','reserving','sending','uncertain','returning') ORDER BY id",(gid,)).fetchall()
+ if not modern and not legacy:return send(vk,peer,'📦 Список заказов\nАктивных заказов нет.')
+ counts,available=fast_quote_stock(g) if modern else ({},False)
+ entries=[]
+ with LOCK:
+  for r in modern:
+   rem=max(0,int(r['quantity'])-int(r['delivered']))
+   if not rem:continue
+   collected,_=guild_trade_queue.progress(DB,r,counts if available else None)
+   status={'requested':'в очереди выдачи','processing':'выдаётся','uncertain':'ожидает подтверждения'}.get(r['status'])
+   status=status or ('готов к выдаче' if collected==rem else 'в сборке')
+   entries.append((int(r['id']),int(r['vk_id']),str(r['title']),rem,collected,status,'Торгового логова'))
+  for r in legacy:
+   rem=max(0,int(r['quantity'])-int(r['delivered_quantity']))
+   if not rem:continue
+   collected=min(rem,max(0,int(r['reserved_quantity'])))
+   status={'ready':'готов к выдаче','reserving':'резервируется','sending':'выдаётся','uncertain':'ожидает подтверждения','returning':'возвращается'}.get(r['status'],'в сборке')
+   entries.append((int(r['id']),int(r['vk_id']),str(r['item_title']),rem,collected,status,'ГИ'))
+ names={}; page='📦 Список заказов'
+ for oid,owner,title,rem,collected,status,source in sorted(entries):
+  if owner not in names:names[owner]=vname(vk,owner).replace('|',' ').replace(']',' ')
+  missing='неизвестно' if collected is None else str(max(0,rem-collected))+' шт.'
+  block=f'\n\n🛒 Заказ {source} №{oid} {status}: {title} — {rem} шт.\nНе хватает: {missing}\nЗаказчик [id{owner}|{names[owner]}].'
+  if len(page)+len(block)>3800:send(vk,peer,page);page='📦 Список заказов (продолжение)'
+  page+=block
+ return send(vk,peer,page)
+
+def fast_quote_stock(g):
+ # Cache helpers are optional across warehouse module versions.
+ key=str(g['id'])
+ cache=getattr(guild_warehouse,'_inventory_cache',None)
+ cache_lock=getattr(guild_warehouse,'_lock',None)
+ if isinstance(cache,dict) and cache_lock is not None:
+  with cache_lock:
+   hit=cache.get(key)
+   if hit and time.monotonic()-hit[0]<30:return hit[1],True
+ saved=getattr(guild_warehouse,'_saved_inventory_counts',None)
+ if callable(saved):
+  try:
+   counts,available=saved(key)
+   if available:
+    _schedule_quote_stock(g)
+    return counts,True
+  except Exception:
+   LOG.warning('Quote snapshot unavailable; using public warehouse reader',exc_info=True)
+ return warehouse_counts_for_guild(g)
+
+def guild_market_price(query,g,*,fast=True,viewer_uid=None):
  """Read-only quote with real warehouse inventory (if available)."""
  # Upgrade the historical typo before quoting. It previously made the
  # configured ring limit invisible to price, warehouse and auto-return.
@@ -1064,21 +1259,23 @@ def guild_market_price(query,g):
      DB.commit()
  fresh=fetch('SELECT * FROM guilds WHERE id=?',(g['id'],))
  cfg=jcfg(fresh or g)
+ # Guild-wide discount, independent of personal shop status.
+ patron_active=guild_tenant.is_home(g['id'])
  item,error=guild_market_controls.quote_any_item(query,int(g["id"]))
  if item is None:
   if error=='ambiguous':
    choices=guild_market_controls.human_price_options(query,int(g['id']))
-   counts,available=warehouse_counts_for_guild(g)
+   counts,available=fast_quote_stock(g) if fast else warehouse_counts_for_guild(g)
    answers=[]
    for title,_ in choices:
     variant,_=guild_market_controls.quote_any_item(title,int(g['id']))
     if variant:
-     quote_text=guild_price_view.format_guild_quote(title,cfg,counts,available,guild_id=int(g['id']),resolved_item=variant)
+     quote_text=guild_price_view.format_guild_quote(title,cfg,counts,available,guild_id=int(g['id']),resolved_item=variant,patron_active=patron_active)
      answers.append(f'🔹 {title}\n'+str(quote_text or 'Цена не установлена'))
    return '\n\n'.join(answers) if answers else '❌ Цена не установлена.'
   return '❌ Предмет не найден в каталоге WellDungeon. Проверь название.'
- counts,available=warehouse_counts_for_guild(g)
- return guild_price_view.format_guild_quote(query,cfg,counts,available,guild_id=int(g["id"]),resolved_item=item)
+ counts,available=fast_quote_stock(g) if fast else warehouse_counts_for_guild(g)
+ return guild_price_view.format_guild_quote(query,cfg,counts,available,guild_id=int(g["id"]),resolved_item=item,patron_active=patron_active)
 
 def dm(vk,m,edit_cmid=None):
  uid=int(m['from_id']);peer=int(m['peer_id']);txt=(m.get('text') or '').strip();t=txt.lower()
@@ -1106,6 +1303,10 @@ def dm(vk,m,edit_cmid=None):
    return send(vk,peer,'❌ Обновление не принято: '+str(exc)[:240])
  if t in ('/кодер','кодер'):
   return send(vk,peer,(f'👑 Кодер подтверждён. VK ID: {uid}. Группа: {GROUP}.' if uid in CODER else f'⛔ VK ID {uid} не назначен Кодером.'))
+ if t.startswith(('/налог личные множители','/налог добавить')):
+  tax_g=current_guild(uid)
+  if not tax_g:return send(vk,peer,'❌ Выбери гильдию.')
+  return send(vk,peer,personal_tax_command(vk,m,tax_g,uid))
  if (t in ('налог','/налог','/мой налог','/налоги','налоги')
       or t.startswith('/налог ') or t.startswith('налог ')) and not t.startswith('/налог личные множители'):
   tax_g=current_guild(uid)
@@ -1115,12 +1316,19 @@ def dm(vk,m,edit_cmid=None):
   tax_result=guild_taxes.handle(DB,LOCK,int(tax_g['id']),uid,tax_message,has(int(tax_g['id']),uid,'ГМ'))
   if tax_result:return send(vk,peer,tax_result)
   if t in ('налог','/налог'):return
+ if t=='/заказы':
+  order_g=current_guild(uid)
+  if not order_g:return send(vk,peer,'❌ Выбери гильдию.')
+  try:return unified_order_list(vk,m,order_g)
+  except Exception:
+   LOG.exception('Private order list failed')
+   return send(vk,peer,'❌ Не удалось получить список заказов.')
  if coder_market_command(vk,peer,uid,txt):return
  if re.match(r'^/?цена(?:\s|$)',txt,re.I):
   item=re.sub(r'^/?цена\s*','',txt,count=1,flags=re.I).strip()
   g_price=current_guild(uid)
   if not item:return send(vk,peer,'Формат: Цена название предмета')
-  if g_price:answer=guild_market_price(item,g_price)
+  if g_price:answer=guild_market_price(item,g_price,viewer_uid=uid)
   else:
    answer=market_items.format_price(item) or '❌ Для цены предметов из полного каталога сначала зарегистрируйся в ГИ.'
   return send(vk,peer,answer)
@@ -1135,6 +1343,7 @@ def dm(vk,m,edit_cmid=None):
   '🖥️главное меню гильдии':'home','главное меню гильдии':'home','⬅️ назад':'home','назад':'home',
   'профиль':'profile','👤 профиль':'profile',
   'настройки':'settings','⚙️ настройки':'settings',
+  'оплата':'payment','💳 оплата':'payment','/оплата':'payment',
   'помощь':'help','ℹ️ помощь':'help'
  }
  code=code or text_map.get(t)
@@ -1156,9 +1365,42 @@ def dm(vk,m,edit_cmid=None):
  if g and (txt.lower().startswith(('/баф','/апо','я оплачиваю')) or ((m.get('payload') or '').find('apo_payout') >= 0 if isinstance(m.get('payload'),str) else False)):
   if guild_buffs.dm(vk,m,g,DB,LOCK,lambda message:send(vk,peer,message),has,member,WD_TOKEN,coder_ids=CODER):return
  if not g:return choose_guild(vk,uid,edit_cmid) if uid in CODER else send(vk,peer,'❌Вы не зарегистрированы в этой гильдии')
+ balance_reply=balance_prefix_setting(g,uid,txt)
+ if balance_reply is not None:return emit(vk,peer,balance_reply)
+ if code=='payment' or (code and code.startswith('payment:')):
+  notice=payment_change(g,uid,code)+'\n\n' if code.startswith('payment:') else ''
+  title,rows=payment_screen(g,uid)
+  return emit(vk,peer,notice+title,rows)
+ if book_interest(vk,m,g):return
  if t in ('/старт','/меню','/обновить клавиатуту','/обновить клавиатуру'):
   if not edit_cmid and t in ('/меню','/старт','/обновить клавиатуту','/обновить клавиатуру'):set_bottom_keyboard(vk,uid)
   code='home'
+ lower=txt.casefold()
+ if lower == '/рассылка' or lower.startswith('/рассылка ' ) or lower.startswith('/рассылка\n'):
+  if not has(g['id'],uid,'ГМ'):
+   return send(vk,peer,'⛔ Рассылку может отправлять только ГМ или Кодер.')
+  body=txt[len('/рассылка'):].strip()
+  if not body:
+   return send(vk,peer,'Формат: /рассылка ТЕКСТ ОБЪЯВЛЕНИЯ')
+  if len(body)>2800:
+   return send(vk,peer,'⛔ Объявление слишком длинное (максимум 2800 символов).')
+  members=allrows('SELECT vk_id FROM members WHERE guild_id=? ORDER BY vk_id',(g['id'],))
+  recipients={int(x['vk_id']) for x in members}
+  allowed=[x for x in sorted(recipients) if mailing_enabled(g['id'],x)]
+  if len(allowed)>1000:
+   return send(vk,peer,'⛔ Слишком много адресатов. Для крупных гильдий требуется очередь рассылки.')
+  sent=failed=0
+  for target in allowed:
+   try:
+    result=vk.messages.send(peer_id=target,random_id=random.randint(1,2147483647),message=f'📢 Объявление гильдии «{g["name"]}»\n\n{body}',disable_mentions=1)
+    if result:sent+=1
+    else:failed+=1
+   except Exception:
+    failed+=1
+    LOG.warning('Mail delivery error guild=%s recipient=%s',g['id'],target)
+   time.sleep(0.4)
+  execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',(g['id'],uid,'guild_mailing',json.dumps({'sent':sent,'failed':failed,'eligible':len(allowed)},ensure_ascii=False)))
+  return send(vk,peer,f'📢 Рассылка завершена.\n✅ Доставлено: {sent}\n❌ Не доставлено: {failed}\nОтключившим рассылку сообщения не отправлялись.')
  if t.startswith('/лимит предметов'):
   return handle_limits_command(vk,peer,uid,g,txt,lambda message: emit(vk,peer,message))
  if auction_settings_command(vk,peer,uid,g,txt,lambda message,rows=None:emit(vk,peer,message,rows)):
@@ -1217,6 +1459,8 @@ def dm(vk,m,edit_cmid=None):
   fresh=fetch('SELECT * FROM guilds WHERE id=?',(g['id'],))
   config=jcfg(fresh)
   key='warehouse_prefix' if section=='склада' else 'command_prefix'
+  if '/'+value==balance_command(config):
+   return emit(vk,peer,'❌ Этот префикс уже используется командой баланса.')
   config[key]=value
   savecfg(g['id'],config,uid,'update_'+key)
   LOG.info('PREFIX SAVED guild=%s actor=%s key=%s',g['id'],uid,key)
@@ -1300,12 +1544,13 @@ def dm(vk,m,edit_cmid=None):
    parts=code.rsplit(':',1)
    rev=int(parts[1]) if len(parts)>1 and parts[1].isdigit() else None
    update_choice(g['id'],'tax_cumulative',parts[0]=='tax_acc',rev,uid)
+   guild_taxes.snapshot_tax_goals(DB,LOCK)
    code='tax'
   g=fetch('SELECT * FROM guilds WHERE id=?',(g['id'],))
   title,rows=screen(g,uid,code,vk)
   return emit(vk,peer,title,rows)
  if code=='noop':return emit(vk,peer,'⚠️ Функция ещё не реализована.')
- if code in ('home','profile','help','settings','guild_settings','global','notice_settings','currency','currency_names','categories','categories:2','tax','tax_rules','tax_account','tax_list','tax_penalties','limits','limits_categories','limits_edit','access','help_general','help_taxes','help_siege','help_commands','help_admin','help_more','help_books','help_news','prefix_warehouse','prefix_command','auction','shard','commission') or code.startswith('limits_page:') or code.startswith('limits_cat:'):
+ if code in ('home','profile','help','settings','guild_settings','global','notice_settings','currency','currency_names','categories','categories:2','tax','tax_rules','tax_account','tax_list','tax_penalties','limits','limits_categories','limits_edit','access','help_general','help_taxes','help_commands','help_admin','help_more','help_books','prefix_warehouse','prefix_command','prefix_balance','auction','shard','commission') or code.startswith('limits_page:') or code.startswith('limits_cat:'):
   title,rows=screen(g,uid,code,vk);execute('INSERT INTO prefs(vk_id,guild_id,screen) VALUES(?,?,?) ON CONFLICT(vk_id) DO UPDATE SET screen=excluded.screen',(uid,g['id'],code));return emit(vk,peer,title,rows)
  return emit(vk,peer,'Неизвестная кнопка. /меню')
 
@@ -1419,6 +1664,37 @@ def _delete_forwarded_hint(vk, message):
            'check HINT_DELETE_FAILED or HINT_DELETE_RESPONSE above',peer,mid,cmid)
  return False
 
+def _hint_send_confirmed(result,peer):
+ if isinstance(result,dict):
+  if 'response' in result:return _hint_send_confirmed(result['response'],peer)
+  if result.get('error') or result.get('error_code'):return False
+  try:
+   return int(result.get('peer_id') or 0)==peer and (int(result.get('conversation_message_id') or 0)>0 or int(result.get('message_id') or 0)>0)
+  except (TypeError,ValueError):return False
+ if isinstance(result,list):return any(_hint_send_confirmed(row,peer) for row in result)
+ return isinstance(result,int) and not isinstance(result,bool) and result>0
+
+def _hint_verify_history(vk, peer, body, started, random_id, source_cmid):
+ # Match the actual outgoing community message, never a user's copy.
+ readers=[(vk,peer)]
+ fallback=_wd_personal_history_reader(peer)
+ if fallback:readers.append(fallback)
+ for delay in (0,0.3,0.7):
+  if delay:time.sleep(delay)
+  for api,read_peer in readers:
+   try:
+    data=api.messages.getHistory(peer_id=read_peer,count=30)
+    for row in data.get('items',[]):
+     if int(row.get('peer_id') or 0)!=read_peer or int(row.get('from_id') or 0)!=-GROUP:continue
+     if int(row.get('date') or 0)<started or int(row.get('conversation_message_id') or 0)<=source_cmid:continue
+     if row.get('text')!=body:continue
+     rid=int(row.get('random_id') or 0)
+     if rid and rid!=random_id:continue
+     return True
+   except Exception as exc:
+    LOG.debug('Hint history verification unavailable peer=%s error=%s',peer,type(exc).__name__)
+ return False
+
 def try_forwarded_riddle(vk,m,g,cfg):
  """Process puzzle forwards, then try to delete only the forwarded wrapper."""
  latest=fetch('SELECT * FROM guilds WHERE id=?',(g['id'],))
@@ -1444,8 +1720,22 @@ def try_forwarded_riddle(vk,m,g,cfg):
  name=str(name).replace('[','').replace(']','').replace('|','').replace('\n',' ').strip() or str(sender)
  LOG.warning('HINT_DELETE RECOGNIZED chat=%s mid=%s cmid=%s forwarded=%s type=%s',
              m.get('peer_id'),m.get('id'),m.get('conversation_message_id'),direct_forward,type(answer).__name__)
- sent=send(vk,int(m['peer_id']),f'[id{sender}|{name}],\n{answer.strip()}' if str(answer).startswith('🚩 ') else f'[id{sender}|{name}], {answer.strip()}')
- if sent is not None and sent is not False and sent != 0:
+ peer=int(m['peer_id'])
+ body=f'[id{sender}|{name}],\n{answer.strip()}' if str(answer).startswith('🚩 ') else f'[id{sender}|{name}], {answer.strip()}'
+ # VK group chat sends may return message_id=0; peer_ids returns per-peer
+ # delivery metadata including conversation_message_id instead.
+ try:
+  started=int(time.time()); rid=random.randint(1,2147483647)
+  sent=vk.messages.send(peer_ids=str(peer),random_id=rid,message=body[:4000],disable_mentions=1)
+ except Exception:
+  LOG.exception('HINT_SEND_API_FAILED peer=%s',peer)
+  sent=None
+ confirmed=_hint_send_confirmed(sent,peer)
+ if not confirmed and direct_forward:
+  confirmed=_hint_verify_history(vk,peer,body[:4000],started,rid,int(m.get('conversation_message_id') or 0))
+ LOG.info('HINT_SEND_RESULT peer=%s confirmed=%s response=%r',peer,confirmed,sent)
+
+ if confirmed:
   if direct_forward:
    removed=_delete_forwarded_hint(vk,m)
    LOG.warning('HINT_DELETE FINISHED chat=%s id=%s deleted=%s',m.get('peer_id'),m.get('id'),removed)
@@ -1691,6 +1981,7 @@ def guild_info_text(vk, guild, target, settings):
   balances.append(f'{money_fmt(amount)}{icon}')
  status=role(gid,target) or 'Игрок'
  rank='👑' if status in ('Кодер','ГМ') else ('🛡️' if status=='Модератор' else '👤')
+ if status=='Модератор':status='Офицер'
  return f'[id{target}|{displayed}] имеет на счету\n'+', '.join(balances)+f'\nРоль: {rank}{status}'
 
 
@@ -1706,8 +1997,8 @@ def manual_bank_command(vk, message, guild, settings, text):
  uid=int(message['from_id']);peer=int(message['peer_id']);gid=int(guild['id'])
  if action=='списать' and not bank_staff(gid,uid):
   send(vk,peer,'⛔ Списывать баланс могут только ГМ, офицер и Кодер.');return True
- if action=='начислить' and not has(gid,uid,'ГМ'):
-  send(vk,peer,'⛔ Начислять баланс могут только ГМ и Кодер.');return True
+ if action=='начислить' and not bank_staff(gid,uid):
+  send(vk,peer,'⛔ Начислять баланс могут только ГМ, офицер и Кодер.');return True
  # A VK reply_message is supplied by VK for a reply in the CURRENT conversation.
  # Its nested peer_id may be a user dialog ID (including the command author's ID)
  # instead of the outer guild chat peer. Comparing those IDs rejects valid
@@ -1775,7 +2066,7 @@ def manual_bank_command(vk, message, guild, settings, text):
               (gid,uid,'manual_balance_'+action,
                json.dumps({'target':target,'slot':slot,'amount':str(amount),'source':key},ensure_ascii=False)))
    total=DB.execute(f'SELECT {column} FROM members WHERE guild_id=? AND vk_id=?',(gid,target)).fetchone()[0]
-   guild_trade_admin.enqueue(DB,gid,key,target,action,money_fmt(amount),icon,uid,actor_name)
+   if guild_tenant.is_home(gid):guild_trade_admin.enqueue(DB,gid,key,target,action,money_fmt(amount),icon,uid,actor_name)
    DB.commit()
  except Exception:
   with LOCK:
@@ -1840,15 +2131,18 @@ def guild_market_admin_command(vk,m,g,cfg,txt,was_prefixed):
    parts=re.split(r'\s*=\s*',body,maxsplit=1)
    if len(parts)==2:
     left,right=(x.strip() for x in parts)
-    item=guild_market_controls.quote(left,gid)
+    item=guild_market_controls.quote_any_item(left,gid)[0]
     alias=right
     if not item:
      # Also accept the reverse order: «Банк сокр рсп = расправа».
-     item=guild_market_controls.quote(right,gid)
+     item=guild_market_controls.quote_any_item(right,gid)[0]
      alias=left
    else:
-    item=guild_market_controls.quote(body,gid)
+    item=guild_market_controls.quote_any_item(body,gid)[0]
     alias=body
+    if not item and " " in body:
+     full,alias=body.rsplit(None,1)
+     item=guild_market_controls.quote_any_item(full,gid)[0]
    if not item:
     raise ValueError('Предмет не найден или название неоднозначно. Укажи полное название или ID.')
    with LOCK:
@@ -1909,6 +2203,44 @@ def guild_market_admin_command(vk,m,g,cfg,txt,was_prefixed):
  return True
 
 
+def book_interest(vk,m,g):
+ txt=(m.get('text') or '').strip();uid=int(m['from_id']);peer=int(m['peer_id']);gid=int(g['id'])
+ match=re.fullmatch(r'(/жор|[+-]жор)(?:\s+(.*))?',txt,re.I|re.S)
+ if not match:return False
+ if not member(gid,uid) and uid not in CODER:
+  send(vk,peer,'❌ Вы не зарегистрированы в этой ГИ.');return True
+ cmd=match[1].casefold();arg=(match[2] or '').strip()
+ if cmd=='/жор' and arg:
+  send(vk,peer,'Формат: /жор');return True
+ items={}
+ if cmd!='/жор':
+  names=[x.strip() for x in arg.split(',') if x.strip()]
+  if not names or len(names)>50:
+   send(vk,peer,'Формат: +жор Рассечение, Слабое исцеление (до 50 книг)');return True
+  for name in names:
+   item=market_items.quote(name)
+   if not item or not (str(item['title']).casefold().startswith('книга') or int(item['item_id']) in market_items.ACTIVE_BOOK_IDS or int(item['item_id']) in market_items.PASSIVE_BOOK_IDS):
+    send(vk,peer,'❌ Книга не найдена или название неоднозначно: '+name);return True
+   items[int(item['item_id'])]=re.sub(r'^Книга\s*[-–—:]\s*','',str(item['title']),flags=re.I)
+ with LOCK:
+  DB.execute('CREATE TABLE IF NOT EXISTS guild_book_interests (guild_id INTEGER NOT NULL, vk_id INTEGER NOT NULL, item_id INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(guild_id,vk_id,item_id))')
+  if cmd=='+жор':
+   DB.executemany('INSERT OR IGNORE INTO guild_book_interests VALUES(?,?,?,?)',[(gid,uid,i,t) for i,t in items.items()])
+  elif cmd=='-жор':
+   DB.executemany('DELETE FROM guild_book_interests WHERE guild_id=? AND vk_id=? AND item_id=?',[(gid,uid,i) for i in items])
+  rows=DB.execute('SELECT MIN(b.title),COUNT(*) FROM guild_book_interests b JOIN members m ON m.guild_id=b.guild_id AND m.vk_id=b.vk_id WHERE b.guild_id=? GROUP BY b.item_id ORDER BY MIN(b.title)',(gid,)).fetchall()
+  DB.commit()
+ if cmd=='/жор':
+  lines=['📚 Жор книг '+g['name'],'➖➖➖➖➖➖➖➖➖']+[f'📘 {r[0]} — 👤 {r[1]}' for r in rows]
+  if not rows:lines.append('Список пока пуст.')
+  chunk=''
+  for line in lines:
+   if len(chunk)+len(line)>3000:send(vk,peer,chunk);chunk=''
+   chunk+=(('\n' if chunk else '')+line)
+  if chunk:send(vk,peer,chunk)
+ else:send(vk,peer,('✅ Добавлено в список: ' if cmd=='+жор' else '✅ Удалено из списка: ')+', '.join(items.values()))
+ return True
+
 def chat(vk,m):
  uid=int(m['from_id']);peer=int(m['peer_id']);txt=(m.get('text') or '').strip();lower=txt.casefold();g=fetch('SELECT * FROM guilds WHERE chat_peer=?',(peer,))
  if uid>0 and lower=='/мой налог':
@@ -1920,12 +2252,28 @@ def chat(vk,m):
    LOG.exception('Personal tax account failed')
    return send(vk,peer,'❌ Ошибка налогового счёта. Проверь logs/bot.log.')
  if g and uid>0:
+  import guild_patron
+  patron_reply=guild_patron.command(vk,m,DB,LOCK,CODER) if guild_tenant.is_home(g['id']) else None
+  if patron_reply is not None:return send(vk,peer,patron_reply)
   # A VK chat participant automatically receives a bank account.
   ensure_bank_account(g['id'],uid)
+  balance_reply=balance_prefix_setting(g,uid,txt)
+  if balance_reply is not None:return send(vk,peer,balance_reply)
+  if book_interest(vk,m,g):return
+  import guild_trader_hint
+  if lower in ('/комиссия вкл','/комиссия выкл'):
+   if not has(g['id'],uid,'ГМ') and uid not in CODER:return send(vk,peer,'⛔ Только ГМ и Кодер.')
+   cfg=jcfg(g);cfg['withdraw_commission_enabled']=lower.endswith('вкл');savecfg(g['id'],cfg,uid,'withdraw_commission')
+   return send(vk,peer,'✅ Комиссия вывода '+('включена' if cfg['withdraw_commission_enabled'] else 'выключена'))
+  hint=guild_trader_hint.calculate(txt)
+  if hint:return send(vk,peer,hint)
+  hint=guild_trader_hint.forward_quote(m,lambda name:guild_market_price(name,g,fast=True,viewer_uid=m.get("from_id")),jcfg(g))
+  if hint:return send(vk,peer,hint)
   reply=m.get('reply_message') or {}
   try: reply_uid=int(reply.get('from_id') or 0)
   except (TypeError,ValueError): reply_uid=0
   if reply_uid>0:ensure_bank_account(g['id'],reply_uid)
+  if lower.startswith(('/налог личные множители','/налог добавить')):return send(vk,peer,personal_tax_command(vk,m,g,uid))
   if (lower in ('/налог','налог','/мой налог','/налоги','налоги')
       or lower.startswith('/налог ') or lower.startswith('налог ')) and not lower.startswith('/налог личные множители'):
    if lower=='/мой налог':
@@ -1989,7 +2337,7 @@ def chat(vk,m):
    # coder's authenticated WD dialogue. This prevents two wallet credits when
    # the same WD confirmation appears in both channels.
    try:
-    trade_in=guild_trade_deposits.process_original(vk,DB,LOCK,int(g['id']),jcfg(g),m,CODER,official_wd_sender(vk))
+    trade_in=guild_trade_deposits.process_original(vk,DB,LOCK,int(g['id']),jcfg(g),m,CODER,official_wd_sender(vk)) if guild_tenant.is_home(g['id']) else None
     if trade_in is not None:
      state=trade_in.get('status')
      if state=='credited':
@@ -2026,9 +2374,14 @@ def chat(vk,m):
    # Configured warehouse caps are different from WD's own cap warnings.
    # Return new excess deposits before preorders or money-accounting handlers.
    try:
+    def return_notice(status,details,uid,title,qty):
+     if status=='returned':
+      send(vk,peer,f'✅ [id{uid}|Игрок], возврат сверх лимита: {title} — {qty} шт. Без списания баланса.')
+     else:
+      send(vk,peer,f'⚠️ [id{uid}|Игрок], возврат {title} — {qty} шт. требует проверки Кодера. Повторно не сдавайте.')
     cap_result=guild_limit_autoreturn.on_verified_deposit(
       vk,DB,LOCK,int(g['id']),f'vk:{peer}:{event_cmid}',jcfg(g),txt,CODER,
-      notify=None)
+      notify=return_notice,origin="gi")
     if cap_result is not None:
      status=cap_result['status']
      if status=='auto_queued':
@@ -2049,7 +2402,7 @@ def chat(vk,m):
          'Начисление заблокировано; будет предпринята повторная проверка API без повторного списания. ')
      if status in ('review','uncertain'):
       LOG.warning('Limit return unresolved guild=%s reason=%s',g['id'],cap_result.get('reason'))
-      return
+      return send(vk,peer,'⚠️ Проверка лимита: '+str(cap_result.get('reason') or 'Требуется сверка Кодера. Баланс не начислен.'))
      return
     # Ignore the matching authenticated confirmation of our own auto-return.
     # This is NOT a paid warehouse withdrawal.
@@ -2082,7 +2435,7 @@ def chat(vk,m):
     LOG.exception('WD COURIER accounting failed guild=%s cmid=%s',g['id'],event_cmid)
     return send(vk,peer,'⚠️ Ошибка учёта передачи. Баланс не изменён. Проверь logs/bot.log.')
    try:
-    guild_trade_deposits.note_original(DB,LOCK,int(g['id']),f'vk:{peer}:{event_cmid}',m,official_wd_sender(vk))
+    if guild_tenant.is_home(g['id']):guild_trade_deposits.note_original(DB,LOCK,int(g['id']),f'vk:{peer}:{event_cmid}',m,official_wd_sender(vk))
    except Exception:
     LOG.exception('Trade deposit receipt evidence failed')
    if courier_result['status'] != 'ignored':
@@ -2175,7 +2528,7 @@ def chat(vk,m):
    if event and cmid > 0:
     source=f'vk:{peer}:{cmid}'
     result=guild_balance_deposits.process_verified_chat_event(
-     DB,LOCK,int(g['id']),source,jcfg(g),event,coder_ids=CODER)
+     DB,LOCK,int(g['id']),source,jcfg(g),event,coder_ids=CODER,guild_vk=vk)
     if result['status']=='credited' and jcfg(g).get('notice_deposit', jcfg(g).get('notices', False)):
      icon=market_items.display_icon(event['item'])
      amount=f'{result["amount"]:,}'.replace(',',' ')
@@ -2217,6 +2570,7 @@ def chat(vk,m):
   if g:return send(vk,peer,'Гильдия уже подключена: '+g['name'])
   name=txt[len('/подключить гильдию '):].strip()[:80]
   if not name:return send(vk,peer,'Укажи название гильдии.')
+  if any(str(row['name']).strip().casefold()==name.casefold() for row in allrows('SELECT name FROM guilds')):return send(vk,peer,'❌ Гильдия с таким названием уже подключена.')
   gid=execute('INSERT INTO guilds(name,chat_peer,settings) VALUES(?,?,?)',(name,peer,json.dumps(DEFAULTS,ensure_ascii=False))).lastrowid
   execute('INSERT INTO members(guild_id,vk_id,role) VALUES(?,?,?)',(gid,uid,'Кодер'))
   # Attach the persistent guild-chat keyboard immediately after a new guild is linked.
@@ -2247,6 +2601,9 @@ def chat(vk,m):
  # PREORDER-FIX-V3 START
  # Handle orders BEFORE generic bank-prefix commands and early non-slash returns.
  # This branch must be in chat(vk,m), not a helper with a similar cfg=jcfg(g) line.
+ if uid>0 and g:
+  import guild_chat_trade
+  if guild_tenant.is_home(g['id']) and guild_chat_trade.dispatch(vk,m,g,DB,LOCK,CODER,jcfg):return
  preorder_match=re.fullmatch(r'/?заказать\s+(.+)',txt,re.I|re.S)
  if preorder_match:
   try:
@@ -2263,7 +2620,7 @@ def chat(vk,m):
    LOG.exception('Preorder cancellation failed guild=%s actor=%s',g['id'],uid)
    return send(vk,peer,'❌ Не удалось отменить заказ. Проверь logs/bot.log.')
  if re.fullmatch(r'/заказы',txt,re.I):
-  try:return guild_book_preorders.list_orders(vk,m,g,DB,LOCK,CODER)
+  try:return unified_order_list(vk,m,g)
   except Exception:
    LOG.exception('Preorder list failed guild=%s',g['id'])
    return send(vk,peer,'❌ Не удалось получить список заказов.')
@@ -2392,7 +2749,7 @@ def chat(vk,m):
  # Direct delivery from the guild warehouse, paid with the same guild
  # internal currency and tariff that verified deposit events credit.
  warehouse_request = (warehouse_match.group(1) or '') if warehouse_match else None
- bank_delivery = re.fullmatch(r'/(?:выдача|получить|забрать)(?:\s+(.*))?',txt,re.I|re.S) if was_prefixed else None
+ bank_delivery = re.fullmatch(r'/(?:выдача|получить)(?:\s+(.*))?',txt,re.I|re.S) if was_prefixed else None
  if bank_delivery:
   warehouse_request=bank_delivery.group(1) or ''
  if warehouse_request is not None:
@@ -2428,7 +2785,7 @@ def chat(vk,m):
  if was_prefixed and (lower in ('/помощь_банка','/помощь','/команды','/баланс')
                       or re.match(r'^/цена(?:\s|$)',lower)):
   return
- if lower=='/инфо':
+ if lower==balance_command(cfg) and (not was_prefixed or lower=='/инфо'):
   # VK has already bound this direct reply to the enclosing guild chat.
   # Do not compare reply_message.peer_id with the chat peer: VK sometimes
   # supplies the author's dialog peer there, especially for replies to self.
@@ -2444,7 +2801,7 @@ def chat(vk,m):
    except Exception:LOG.exception('Preorder info render failed guild=%s',g['id'])
   return send(vk,peer,info or '❌ Не удалось открыть баланс. Попробуйте позже.')
  # Legacy /баланс without the prefix is no longer used either.
- if lower=='/баланс':return
+ if lower in ('/баланс','/инфо'):return
  if manual_bank_command(vk,m,g,cfg,txt):return
  if auction_settings_command(vk,peer,uid,g,txt,lambda message,rows=None:send(vk,peer,message),in_chat=True):
   return
@@ -2456,38 +2813,12 @@ def chat(vk,m):
  if re.match(r'^/?цена(?:\s|$)',txt,flags=re.I):
   if not member(g['id'],uid) and uid not in CODER:return send(vk,peer,'❌Вы не зарегистрированы в этой гильдии')
   item=re.sub(r'^/?цена\s*','',txt,count=1,flags=re.I).strip()
-  answer=guild_market_price(item,g) if item else None
+  answer=guild_market_price(item,g,viewer_uid=uid) if item else None
   if answer:return send(vk,peer,answer)
   return
  if not txt.startswith('/'):return
  if not member(g['id'],uid) and uid not in CODER:return send(vk,peer,'❌Вы не зарегистрированы в этой гильдии')
- if lower == '/рассылка' or lower.startswith('/рассылка ' ) or lower.startswith('/рассылка\n'):
-  if not has(g['id'],uid,'ГМ'):
-   return send(vk,peer,'⛔ Рассылку может отправлять только ГМ или Кодер.')
-  body=txt[len('/рассылка'):].strip()
-  if not body:
-   return send(vk,peer,'Формат: /рассылка ТЕКСТ ОБЪЯВЛЕНИЯ')
-  if len(body)>2800:
-   return send(vk,peer,'⛔ Объявление слишком длинное (максимум 2800 символов).')
-  members=allrows('SELECT vk_id FROM members WHERE guild_id=? ORDER BY vk_id',(g['id'],))
-  recipients={int(x['vk_id']) for x in members}
-  recipients.update(CODER)
-  recipients.discard(uid)  # Sender already sees the announcement in guild chat.
-  allowed=[x for x in sorted(recipients) if mailing_enabled(g['id'],x)]
-  if len(allowed)>1000:
-   return send(vk,peer,'⛔ Слишком много адресатов. Для крупных гильдий требуется очередь рассылки.')
-  sent=failed=0
-  for target in allowed:
-   try:
-    result=vk.messages.send(peer_id=target,random_id=random.randint(1,2147483647),message=f'📢 Объявление гильдии «{g["name"]}»\n\n{body}',disable_mentions=1)
-    if result:sent+=1
-    else:failed+=1
-   except Exception:
-    failed+=1
-    LOG.warning('Mail delivery error guild=%s recipient=%s',g['id'],target)
-   time.sleep(0.4)
-  execute('INSERT INTO audit(guild_id,actor,action,details) VALUES(?,?,?,?)',(g['id'],uid,'guild_mailing',json.dumps({'sent':sent,'failed':failed,'eligible':len(allowed)},ensure_ascii=False)))
-  return send(vk,peer,f'📢 Рассылка завершена.\n✅ Доставлено: {sent}\n❌ Не доставлено: {failed}\nОтключившим рассылку сообщения не отправлялись.')
+ if lower=='/рассылка' or lower.startswith(('/рассылка ','/рассылка\n')):return send(vk,peer,'📩 Отправь команду в ЛС сообщества ГИ.')
  if lower.startswith('/налог личные множители'):
   if not has(g['id'],uid,'ГМ'):return send(vk,peer,'⛔ Требуемая роль: ГМ и выше.')
   parsed=read_multiplier_command(txt)
@@ -2503,22 +2834,35 @@ def chat(vk,m):
   set_tax_multiplier(g['id'],target,gold,trophies,uid)
   return send(vk,peer,f'✅ Множители обновлены: [id{target}|игрок] — {gold:g}🌕 / {trophies:g}🏅')
  if lower=='/меню':return send(vk,peer,'🖥️ Меню управления доступно в ЛС сообщества; кнопки чата: /обновить клавиатуру.')
- if lower.startswith('/гм '):
-  if uid not in CODER:return send(vk,peer,'⛔ Только Кодер может назначить ГМ.')
-  arg=txt.split(maxsplit=1)[1].strip();uid2=parse_id(arg)
-  if not uid2 or not member(g['id'],uid2):return send(vk,peer,'Игрок должен зарегистрироваться. Формат: /гм 123456')
-  execute("UPDATE members SET role='ГМ' WHERE guild_id=? AND vk_id=?",(g['id'],uid2));return send(vk,peer,'✅ Назначен ГМ: '+str(uid2))
- if lower.startswith('/модератор ') or lower.startswith('/игрок '):
-  if not has(g['id'],uid,'ГМ'):return send(vk,peer,'⛔ Нужны права ГМ.')
-  newrole='Модератор' if lower.startswith('/модератор ') else 'Игрок';uid2=parse_id(txt.split(maxsplit=1)[1].strip())
-  if not uid2 or not member(g['id'],uid2):return send(vk,peer,'Игрок не зарегистрирован.')
-  if has(g['id'],uid2,'ГМ'):return send(vk,peer,'⛔ Нельзя менять должность ГМ или Кодера.')
-  execute('UPDATE members SET role=? WHERE guild_id=? AND vk_id=?',(newrole,g['id'],uid2));return send(vk,peer,f'✅ {uid2}: {newrole}')
+ role_cmd=re.fullmatch(r'/(гм|офицер|разжаловать|модератор|игрок)(?:\s+(.*))?',txt,re.I|re.S)
+ if role_cmd:
+  cmd=role_cmd[1].casefold();arg=(role_cmd[2] or '').strip()
+  if cmd=='гм' and uid not in CODER:return send(vk,peer,'⛔ Только Кодер может назначить ГМ.')
+  if cmd!='гм' and not has(g['id'],uid,'ГМ'):return send(vk,peer,'⛔ Нужны права ГМ.')
+  try:
+   target,rest=guild_trade_admin.target_args(vk,m,arg)
+   if rest:raise ValueError('Укажи только ссылку игрока.')
+  except Exception:return send(vk,peer,'❌ Ответь игроку, перешли его сообщение или укажи ссылку VK.')
+  if not member(g['id'],target):return send(vk,peer,'❌ Игрок не зарегистрирован в этой ГИ.')
+  if target in CODER:return send(vk,peer,'⛔ Нельзя менять должность Кодера.')
+  if uid not in CODER and has(g['id'],target,'ГМ'):return send(vk,peer,'⛔ Только Кодер может менять должность ГМ.')
+  newrole='ГМ' if cmd=='гм' else ('Модератор' if cmd in ('офицер','модератор') else 'Игрок')
+  execute('UPDATE members SET role=? WHERE guild_id=? AND vk_id=?',(newrole,g['id'],target))
+  name=vname(vk,target)
+  if not name or name==str(target):name='Игрок'
+  name=name.replace('[','').replace(']','').replace('|',' ')
+  label=f'[id{target}|{name}]'
+  if newrole=='Игрок':
+   return send(vk,peer,f'📉 {label}, вы скатились с карьерной лестницы!\n👤 Новая должность: Игрок.')
+  title='Офицер' if newrole=='Модератор' else 'ГМ'
+  icon='🛡️' if newrole=='Модератор' else '👑'
+  return send(vk,peer,f'🎉 {label}, вы поднялись по карьерной лестнице!\n{icon} Новая должность: {title}.')
  if lower.startswith('/префикс '):
   if not has(g['id'],uid,'ГМ'):return send(vk,peer,'⛔ Нужны права ГМ.')
   value=txt.split(maxsplit=1)[1].strip();
   if value.casefold().startswith('команд '):value=value[7:].strip()
   if not re.fullmatch(r'[\wа-яА-ЯёЁ-]{2,20}',value):return send(vk,peer,'Префикс: 2–20 букв/цифр, без пробелов.')
+  if '/'+value.casefold()==balance_command(cfg):return send(vk,peer,'❌ Этот префикс уже используется командой баланса.')
   cfg['command_prefix']=value.casefold();savecfg(g['id'],cfg,uid,'prefix');return send(vk,peer,'✅ Новый префикс: '+value)
  if lower.startswith('/склад ник '):
   if not has(g['id'],uid,'ГМ'):
@@ -2579,7 +2923,7 @@ def chat(vk,m):
   if not has(g['id'],uid,'ГМ'):return send(vk,peer,'⛔ Нужны права ГМ.')
   return send(vk,peer,guild_deposit_guard.diagnostic_text())
  if lower.startswith('/лимит предметов'):
-  return handle_limits_command(vk,peer,uid,g,txt,lambda message: send(vk,peer,message))
+  return send(vk,peer,'📩 Отправь команду в ЛС сообщества ГИ.')
  if was_prefixed:
   return send(vk,peer,'❓ Неизвестная команда гильдии.')
 
@@ -2745,10 +3089,8 @@ def process_guild_chat_button(vk, peer, uid, code):
    settings=json.loads(cfgrow['settings']) if cfgrow else {}
    guild_count=len(allrows('SELECT id FROM guilds'))
    guild_key=str(guild['id'])
-   guild_token=os.getenv('WD_GUILD_TOKEN_'+guild_key,'').strip()
-   if not guild_token and guild_count==1:
-    guild_token=WD_TOKEN
-   if not guild_token and guild_count>1:
+   guild_token=guild_warehouse_orders.resolve_token(guild['id'],guild_count)
+   if not guild_token:
     pages=['📚 Книгохранилище недоступно: для каждой гильдии нужен собственный WD-токен с правом чтения склада.' if code=='books' else '📦 Склад этой гильдии не подключён. Для каждой гильдии нужен собственный WD-токен с правом чтения склада.']
    else:
     pages=(guild_warehouse.read_books(guild_token,cache_key=guild_key) if code=='books'
@@ -2850,6 +3192,15 @@ def auction_price_report_loop(vk):
     if not prices:continue
     # Sending corrections respects each guild's auction notification toggle.
     # Even with notices off, local snapshots keep accumulating (max 24).
+    with LOCK:
+     DB.execute('CREATE TABLE IF NOT EXISTS guild_auction_frozen (guild_id INTEGER,item_id INTEGER,avg_gold TEXT,PRIMARY KEY(guild_id,item_id))')
+     exists=DB.execute('SELECT 1 FROM guild_auction_frozen WHERE guild_id=? LIMIT 1',(gid,)).fetchone()
+     due=auction_changes.is_report_due(DB,gid,slice_count)
+     if not exists or due:
+      means=auction_changes.averaged_latest_scans(DB,gid,slice_count)
+      auction_changes.freeze_prices(DB,gid,means or prices)
+      if due and not cfg.get('notice_auction',False):auction_changes.mark_report_sent(DB,gid,{})
+      DB.commit()
     if not cfg.get('notice_auction',False):continue
     auto_items={iid:meta for iid,meta in item_map.items()
                 if guild_market_controls.price_for(gid, {'item_id':iid,'category':meta['category']})[0] is None}
@@ -3071,6 +3422,33 @@ def _coder_dm_history_worker(api,owner,stop_event):
    stop_event.wait(30)
 
 
+_WD_HISTORY_READER = None
+_WD_HISTORY_VERIFIED_UNTIL = 0
+
+def _wd_personal_history_reader(peer):
+ global _WD_HISTORY_READER, _WD_HISTORY_VERIFIED_UNTIL
+ # Explicit mapping supplied by the coder for Happy Wolves only.
+ if int(peer)!=2000000001:return None
+ g=fetch('SELECT id,name FROM guilds WHERE chat_peer=?',(peer,))
+ if not g or int(g['id'])!=1 or str(g['name']).strip().casefold()!='happy wolves':return None
+ try:
+  if _WD_HISTORY_READER is None or time.monotonic()>=_WD_HISTORY_VERIFIED_UNTIL:
+   secret,kind,source=_gb_personal_token()
+   if not secret:return None
+   api=vk_api.VkApi(token=secret).get_api()
+   info=api.users.get()
+   if not info or int(info[0]['id'])!=621499736 or 621499736 not in CODER:return None
+   members=api.messages.getConversationMembers(peer_id=2000000530).get('items',[])
+   if not any(int(m.get('member_id',0))==-232814401 for m in members):return None
+   _WD_HISTORY_READER=api
+   _WD_HISTORY_VERIFIED_UNTIL=time.monotonic()+300
+  return _WD_HISTORY_READER,2000000530
+ except Exception as exc:
+  _WD_HISTORY_READER=None
+  LOG.warning('WD personal history fallback unavailable (%s)',type(exc).__name__)
+  return None
+
+
 def coder_private_longpoll_loop():
  """Use exactly GB bot's encrypted personal authorization and user LongPoll."""
  from vk_api.longpoll import VkLongPoll,VkEventType
@@ -3126,6 +3504,19 @@ def coder_private_longpoll_loop():
 MESSAGE_LANES=[ThreadPoolExecutor(max_workers=1,thread_name_prefix=f'GuildMsg{i}')
                for i in range(6)]
 GAME_LEDGER_LANE=ThreadPoolExecutor(max_workers=1,thread_name_prefix='WDLedger')
+TRADER_HINT_LANE=ThreadPoolExecutor(max_workers=3,thread_name_prefix='TraderHint')
+
+def _fast_trader_hint(m):
+ try:
+  import guild_trader_hint
+  peer=int(m['peer_id'])
+  g=fetch('SELECT * FROM guilds WHERE chat_peer=?',(peer,))
+  if not g:return
+  vk=vk_api.VkApi(token=TOKEN).get_api()
+  answer=guild_trader_hint.forward_quote(m,lambda name:guild_market_price(name,g,fast=True,viewer_uid=m.get("from_id")),jcfg(g))
+  if answer:send(vk,peer,answer)
+ except Exception:LOG.exception('Fast trader hint failed')
+
 
 def _process_incoming(vk,m,game_message=False):
     peer=int(m['peer_id'])
@@ -3156,19 +3547,24 @@ def _warehouse_return_retry_loop():
     vk=vk_api.VkApi(token=TOKEN).get_api()
     # Worker starts on bot launch. Only read-only verification failures can
     # be retried; unknown results from mutating API calls are never replayed.
+    retry_delay=1
     while True:
         try:
             results=guild_limit_autoreturn.resume_api_waiting_returns(DB,LOCK)
+            retry_delay=1
             for gid,source,status,detail in results:
                 LOG.info('Deferred warehouse return guild=%s source=%s result=%s',gid,source,status)
-                if status=='returned':
-                    with LOCK:
-                        row=DB.execute('SELECT chat_peer FROM guilds WHERE id=?',(gid,)).fetchone()
-                    if row:
-                        label='✅ Возврат предмета сверх лимита подтверждён.'
-                        send(vk,int(row[0]),label)
-        except Exception:LOG.exception('Warehouse return recovery loop failed')
-        time.sleep(30)
+                with LOCK:
+                    row=DB.execute('SELECT chat_peer FROM guilds WHERE id=?',(gid,)).fetchone()
+                    job=DB.execute('SELECT owner_vk_id,item_title,quantity FROM guild_limit_returns WHERE guild_id=? AND deposit_source=?',(gid,source)).fetchone()
+                if row and row[0] and job:
+                    uid,title,qty=job
+                    label=(f'✅ [id{uid}|Игрок], возврат сверх лимита: {title} — {qty} шт. Без списания баланса.' if status=='returned' else f'⚠️ [id{uid}|Игрок], возврат {title} — {qty} шт. требует проверки Кодера. Повторно не сдавайте.')
+                    send(vk,int(row[0]),label)
+        except Exception:
+            LOG.exception('Warehouse return recovery loop failed')
+            retry_delay=min(60,max(5,retry_delay*2))
+        time.sleep(retry_delay)
 
 def main():
  market_items.ensure_core_items()
@@ -3176,6 +3572,7 @@ def main():
  if not CODER:LOG.warning('CODER_VK_IDS unset: no one can connect guilds')
  LOG.info('Starting VK group=%d, coder_count=%d, guilds=%d',GROUP,len(CODER),len(allrows('SELECT id FROM guilds')))
  threading.Thread(target=coder_private_longpoll_loop,daemon=True,name='CoderPrivateVKInbox').start()
+ guild_limit_autoreturn.recover_interrupted_returns(DB,LOCK)
  threading.Thread(target=_warehouse_return_retry_loop,daemon=True,name='WarehouseReturnRetry').start()
  reconnect_failures=0
  wd_thread_started=False
@@ -3190,6 +3587,9 @@ def main():
    session=vk_api.VkApi(token=TOKEN)
    vk=session.get_api()
    lp=VkBotLongPoll(session,GROUP,wait=25)
+   if not globals().get('_tax_notice_started',False):
+    threading.Thread(target=guild_taxes.weekly_notice_loop,args=(vk,DB,LOCK),daemon=True,name='GuildTaxNotice').start()
+    globals()['_tax_notice_started']=True
    if not world_boss_thread_started:
     threading.Thread(target=guild_world_boss.monitor_loop,args=(vk,DB,LOCK),daemon=True,name='WorldBossTimers').start()
     world_boss_thread_started=True
@@ -3210,11 +3610,11 @@ def main():
    if not wd_chat_monitor_started:
     threading.Thread(target=guild_wd_chat_monitor.monitor_loop,
       args=(vk,DB,LOCK,lambda:allrows('SELECT chat_peer FROM guilds'),chat),
-      daemon=True,name='WDWarehouseChatMonitor').start()
+      kwargs={'personal_reader':_wd_personal_history_reader},daemon=True,name='WDWarehouseChatMonitor').start()
     wd_chat_monitor_started=True
-   LOG.warning('HINT_DELETE PATCH6 active file=%s', __file__)
+   LOG.info('Guild bot active file=%s', __file__)
    if not globals().get('_buff_monitor_started',False):
-    threading.Thread(target=guild_buffs.monitor_loop,args=(DB,LOCK,lambda:allrows('SELECT id,chat_peer FROM guilds'),lambda peer,text:send(vk,peer,text)),daemon=True,name='GuildBuffDispatcher').start()
+    threading.Thread(target=guild_buffs.monitor_loop,args=(DB,LOCK,lambda:allrows('SELECT id,chat_peer FROM guilds'),lambda peer,text:send(vk,peer,text),vk),daemon=True,name='GuildBuffDispatcher').start()
     globals()['_buff_monitor_started']=True
    LOG.info('VK connected, listening for messages')
    # Resume only queued (never processing/uncertain) orders after restart.
@@ -3263,6 +3663,11 @@ def main():
      continue
     cmid=int(m.get('conversation_message_id') or m.get('id') or 0)
     if cmid and not execute('INSERT OR IGNORE INTO incoming VALUES(?,?)',(peer,cmid)).rowcount:continue
+    if peer>=2000000000 and sender>0 and not str(m.get('text') or '').strip() and m.get('fwd_messages'):
+     import guild_trader_hint
+     if guild_trader_hint.forwarded_offer(m):
+      TRADER_HINT_LANE.submit(_fast_trader_hint,dict(m))
+      continue
     if peer>=2000000000 and sender==official_wd_sender(vk):
      GAME_LEDGER_LANE.submit(_process_incoming,vk,m,True)
     else:
