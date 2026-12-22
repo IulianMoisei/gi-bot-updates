@@ -1192,26 +1192,29 @@ def unified_order_list(vk,m,g):
   modern=DB.execute("SELECT * FROM guild_trade_orders WHERE guild_id=? AND status IN ('open','requested','processing','uncertain') ORDER BY id",(gid,)).fetchall()
   legacy=DB.execute("SELECT * FROM guild_book_preorders WHERE guild_id=? AND status IN ('pending','ready','reserving','sending','uncertain','returning') ORDER BY id",(gid,)).fetchall()
  if not modern and not legacy:return send(vk,peer,'📦 Список заказов\nАктивных заказов нет.')
- counts,available=fast_quote_stock(g) if modern else ({},False)
- entries=[]
+ counts,available=fast_quote_stock(g)
+ entries=[];shortages={}
  with LOCK:
+  if available:
+   for iid in {int(r['item_id']) for r in (*modern,*legacy)}:
+    shortages[iid]=guild_trade_queue.total_shortage(DB,gid,iid,counts.get(iid,0))
   for r in modern:
    rem=max(0,int(r['quantity'])-int(r['delivered']))
    if not rem:continue
    collected,_=guild_trade_queue.progress(DB,r,counts if available else None)
    status={'requested':'в очереди выдачи','processing':'выдаётся','uncertain':'ожидает подтверждения'}.get(r['status'])
    status=status or ('готов к выдаче' if collected==rem else 'в сборке')
-   entries.append((int(r['id']),int(r['vk_id']),str(r['title']),rem,collected,status,'Торгового логова'))
+   entries.append((int(r['id']),int(r['vk_id']),str(r['title']),rem,collected,status,'Торгового логова',int(r['item_id'])))
   for r in legacy:
    rem=max(0,int(r['quantity'])-int(r['delivered_quantity']))
    if not rem:continue
    collected=min(rem,max(0,int(r['reserved_quantity'])))
    status={'ready':'готов к выдаче','reserving':'резервируется','sending':'выдаётся','uncertain':'ожидает подтверждения','returning':'возвращается'}.get(r['status'],'в сборке')
-   entries.append((int(r['id']),int(r['vk_id']),str(r['item_title']),rem,collected,status,'ГИ'))
+   entries.append((int(r['id']),int(r['vk_id']),str(r['item_title']),rem,collected,status,'ГИ',int(r['item_id'])))
  names={}; page='📦 Список заказов'
- for oid,owner,title,rem,collected,status,source in sorted(entries):
+ for oid,owner,title,rem,collected,status,source,iid in sorted(entries,key=lambda r:(r[0],r[6])):
   if owner not in names:names[owner]=vname(vk,owner).replace('|',' ').replace(']',' ')
-  missing='неизвестно' if collected is None else str(max(0,rem-collected))+' шт.'
+  missing=str(shortages[iid])+' шт.' if iid in shortages else 'неизвестно'
   block=f'\n\n🛒 Заказ {source} №{oid} {status}: {title} — {rem} шт.\nНе хватает: {missing}\nЗаказчик [id{owner}|{names[owner]}].'
   if len(page)+len(block)>3800:send(vk,peer,page);page='📦 Список заказов (продолжение)'
   page+=block
@@ -2315,10 +2318,10 @@ def chat(vk,m):
      if observed.get('changes'):
       profile_lines.append(str(observed['changes']).strip())
      if observed.get('progress'):
-      name = vname(vk,observed['uid'])
+      name = vname(vk,observed['uid']).replace('|',' ').replace(']',' ').replace('[',' ').replace('\n',' ')
       profile_lines.append(str(observed['progress']).replace('{VK_NAME}',
           f'[id{observed["uid"]}|{name}]').strip())
-     if profile_lines:send(vk,peer,'\n\n'.join(profile_lines))
+     for profile_line in profile_lines:send(vk,peer,profile_line)
    except Exception:
     LOG.exception('WD profile observation/progress failed guild=%s',g['id'])
   # Verified inspection and board results can supply a guild and/or level.
