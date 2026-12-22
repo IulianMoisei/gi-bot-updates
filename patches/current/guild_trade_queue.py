@@ -106,7 +106,7 @@ def progress(db,row,counts):
 def total_shortage(db,gid,iid,stock):
     """Missing units across the shared FIFO, including GI and direct claims."""
     return max(0,trade_claim(db,gid,iid)+legacy_claim(db,gid,iid)
-               +direct_claim(db,gid,iid)-max(0,int(stock)))
+               -max(0,int(stock)-direct_claim(db,gid,iid)))
 
 def enqueue_shortage(db,row,counts,coders):
     """Called under the order transaction; at most one notice per order/coder."""
